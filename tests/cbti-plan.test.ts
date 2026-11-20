@@ -193,7 +193,7 @@ describe('夜间离床监测', () => {
 
   before(async () => {
     await db.query(`INSERT INTO iot_products (product_key, name) VALUES ('cis_ib', '床垫') ON CONFLICT DO NOTHING`);
-    await db.query(`INSERT INTO iot_device_bindings (product_key, sn, user_id) VALUES ('cis_ib', $1, $2)`, [SN, USER2]);
+    await db.query(`INSERT INTO iot_device_bindings (product_key, sn, user_id, bound_at) VALUES ('cis_ib', $1, $2, '2026-10-01T00:00:00+08:00')`, [SN, USER2]);
     const joined = await plans.joinPlan(USER2, {
       intake,
       consent: consent(plans.CBTI_CONSENT_VERSION),
@@ -204,7 +204,7 @@ describe('夜间离床监测', () => {
     // 直接置为完整轨、已通过资格校验，最早上床 01:00
     await db.query(
       `UPDATE cbti_plans SET status = 'active', track = 'full', prescribed_tib_min = 360, active_since_day = 7,
-         baseline_bed_time = '23:30', night_profile_json = '{"qualified":true,"sleepHrBaseline":55}'::jsonb
+         baseline_bed_time = '23:30', night_profile_json = '{"qualified":true,"qualificationVersion":2,"sleepHrBaseline":55}'::jsonb
        WHERE id = $1`,
       [planId],
     );
@@ -230,6 +230,15 @@ describe('夜间离床监测', () => {
   test('辗转够久：记一次提醒并入队推送，重复评估不重复推送', async () => {
     const row = (await plans.loadLivePlan(USER2))!;
     const now = new Date(Date.parse(`${NIGHT}T00:40:00+08:00`) + 280 * 30_000);
+    await db.query(`UPDATE cbti_plans SET night_profile_json = night_profile_json - 'qualificationVersion' WHERE id = $1`, [planId]);
+    const legacy = await monitor.evaluatePlanNight(row, now);
+    assert.equal(legacy.prompt, null);
+    await db.query(`UPDATE cbti_plans SET night_profile_json = $2 WHERE id = $1`, [planId, JSON.stringify(row.night_profile_json)]);
+    const readOnly = await monitor.getNightStatus(USER2, now);
+    assert.equal(readOnly?.state, 'in_bed');
+    assert.equal(readOnly?.prompt, null);
+    assert.equal((await db.query(`SELECT 1 FROM cbti_night_events WHERE plan_id = $1`, [planId])).rows.length, 0);
+    assert.equal((await db.query(`SELECT 1 FROM push_queue WHERE user_id = $1`, [USER2])).rows.length, 0);
     const status = await monitor.evaluatePlanNight(row, now);
     assert.equal(status.inWindow, true);
     assert.equal(status.source?.deviceId, SN);
@@ -240,6 +249,11 @@ describe('夜间离床监测', () => {
     const queued = await db.query<{ category: string; event_id: string }>(`SELECT category, event_id FROM push_queue WHERE user_id = $1`, [USER2]);
     assert.equal(queued.rows.length, 1);
     assert.equal(queued.rows[0]!.category, 'leave_bed_sound');
+    assert.equal((await monitor.getNightStatus(USER2, now))?.prompt?.eventId, queued.rows[0]!.event_id);
+    const afterGap = await monitor.getNightStatus(USER2, new Date(now.getTime() + 120_000));
+    assert.equal(afterGap?.source?.fresh, false);
+    assert.equal(afterGap?.state, 'unknown');
+    assert.equal(afterGap?.prompt, null);
   });
 
   test('推送：离床类超 60 秒作废；未配置通道记为 skipped；已送达记录通道与时延', async () => {
@@ -267,16 +281,77 @@ describe('夜间离床监测', () => {
     assert.ok(stats.some((s) => s.provider === 'getui' && s.vendor === 'xiaomi' && s.status === 'sent'));
   });
 
+  test('夜间渠道执行未知时只尝试最新 Android 安装一次', async () => {
+    const { registerCbtiPushGate } = await import('../src/services/cbti/pushGate.js');
+    const now = new Date(Date.parse(`${NIGHT}T00:40:00+08:00`) + 280 * 30_000 + 30_000);
+    await db.query(
+      `INSERT INTO push_devices (user_id, platform, token, provider, updated_at) VALUES
+       ($1, 'android', 'older-android', 'getui', '2026-10-18T20:00:00+08:00'),
+       ($1, 'android', 'newer-android', 'getui', '2026-10-19T20:00:00+08:00'),
+       ($1, 'ios', 'newest-ios', 'getui', '2026-10-19T21:00:00+08:00')`,
+      [USER2],
+    );
+    const sent: string[] = [];
+    providers.setPushProviderOverrides({
+      getui: {
+        name: 'getui', configured: () => true,
+        send: async (target) => { sent.push(target.token); return { status: 'failed', error: 'provider timeout' }; },
+      },
+    });
+    registerCbtiPushGate();
+    // 固定时钟回放待发送的同一事件，覆盖 provider 超时。
+    await db.query(`UPDATE push_queue SET status = 'pending' WHERE user_id = $1 AND category = 'leave_bed_sound'`, [USER2]);
+    try {
+      assert.equal((await push.dispatchPushQueue(now)).failed, 1);
+      assert.deepEqual(sent, ['newer-android']);
+      const { rows: [queue] } = await db.query<{ status: string }>(
+        `SELECT status FROM push_queue WHERE user_id = $1 AND category = 'leave_bed_sound'`, [USER2],
+      );
+      assert.equal(queue?.status, 'delivery_unknown');
+      assert.equal((await push.dispatchPushQueue(now)).failed, 0);
+    } finally {
+      providers.setPushProviderOverrides({});
+    }
+  });
+
   test('计划模式夜间时段：非离床类推送延后到起床锚', async () => {
     const { cbtiPushGate } = await import('../src/services/cbti/pushGate.js');
     const night = new Date(`${NIGHT}T02:00:00+08:00`);
     const decision = await cbtiPushGate({ userId: USER2, category: 'plan', now: night, sentTodayNonExempt: 0 });
     assert.equal(decision.action, 'defer');
     assert.equal(decision.action === 'defer' && decision.until.toISOString(), new Date(`${NIGHT}T07:00:00+08:00`).toISOString());
-    const bed = await cbtiPushGate({ userId: USER2, category: 'leave_bed_sound', now: night, sentTodayNonExempt: 9 });
-    assert.equal(bed.action, 'send');
+    const unscoped = await cbtiPushGate({ userId: USER2, category: 'leave_bed_sound', now: night, sentTodayNonExempt: 9 });
+    assert.deepEqual(unscoped, { action: 'drop', reason: 'night_event_missing' });
     const day = await cbtiPushGate({ userId: USER2, category: 'plan', now: new Date(`${NIGHT}T12:00:00+08:00`), sentTodayNonExempt: 3 });
     assert.equal(day.action, 'drop');
+  });
+
+  test('发出夜间提醒前复核真实事件、计划轮次、手动离床和最新床垫证据', async () => {
+    const { cbtiPushGate } = await import('../src/services/cbti/pushGate.js');
+    const now = new Date(Date.parse(`${NIGHT}T00:40:00+08:00`) + 280 * 30_000 + 30_000);
+    const queued = (await db.query<{ event_id: string; data_json: Record<string, unknown> }>(
+      `SELECT event_id, data_json FROM push_queue WHERE user_id = $1 AND category = 'leave_bed_sound'`, [USER2],
+    )).rows[0]!;
+    const gate = { userId: USER2, category: 'leave_bed_sound' as const, now, sentTodayNonExempt: 9, eventId: queued.event_id, data: queued.data_json };
+    assert.equal((await cbtiPushGate(gate)).action, 'send');
+    assert.equal((await cbtiPushGate({ ...gate, data: { ...gate.data, cycleId: 2 } })).action, 'drop');
+    await db.query(
+      `INSERT INTO cbti_night_events (user_id, plan_id, event_id, night_date, kind, occurred_at, source)
+       VALUES ($1, $2, 'test:manual-out', $3, 'leave_bed', $4, 'button')`,
+      [USER2, planId, NIGHT, now],
+    );
+    assert.equal((await cbtiPushGate(gate)).action, 'drop');
+    assert.equal((await monitor.getNightStatus(USER2, now))?.prompt, null);
+    await db.query(`DELETE FROM cbti_night_events WHERE user_id = $1 AND event_id = 'test:manual-out'`, [USER2]);
+    await db.query(
+      `UPDATE iot_sleep_epochs SET in_bed_ratio = 0 WHERE sn = $1 AND epoch_start = $2`,
+      [SN, new Date(now.getTime() - 60_000)],
+    );
+    assert.equal((await cbtiPushGate(gate)).action, 'drop');
+    await db.query(
+      `UPDATE iot_sleep_epochs SET in_bed_ratio = 1 WHERE sn = $1 AND epoch_start = $2`,
+      [SN, new Date(now.getTime() - 60_000)],
+    );
   });
 
   test('早晨预填：上床、起床时刻与待确认的有声提醒', async () => {

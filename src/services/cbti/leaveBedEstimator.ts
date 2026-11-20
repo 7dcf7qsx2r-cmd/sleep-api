@@ -122,10 +122,15 @@ export function detectTransitions(epochs: EstimatorEpoch[], flipLatencyMs = 0, t
       gap += 1;
       runValue = null;
       runLength = 0;
-      if (gap >= GAP_UNKNOWN_EPOCHS) state = 'unknown';
+    }
+    if (gap >= GAP_UNKNOWN_EPOCHS) {
+      state = 'unknown';
+      known = null;
+      inBedSinceMs = null;
+    }
+    if (epoch.inBed == null) {
       continue;
     }
-    if (gap >= GAP_UNKNOWN_EPOCHS) state = 'unknown';
     gap = 0;
     if (runValue === epoch.inBed) {
       runLength += 1;
@@ -340,28 +345,25 @@ function bucketIndex(minutes: number): number {
 }
 
 function withinOneBucket(a: number | null, b: number | null): boolean | null {
-  if (a == null || b == null) return null;
+  if (a == null || b == null || !Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b < 0) return null;
   return Math.abs(bucketIndex(a) - bucketIndex(b)) <= 1;
 }
 
 /** 第 7.2 节第 2 道关：基线 ≥ 5 晚覆盖率 ≥ 90%，离床次数一致 ≥ 80%，入睡与夜醒相差不超过一档 ≥ 70%。 */
 export function evaluateQualification(nights: QualificationNight[]): { qualified: boolean; reason: string | null } {
-  const covered = nights.filter((n) => n.coverage >= 0.9);
+  const covered = nights.filter((n) => n.coverage >= 0.9 && n.coverage <= 1);
   if (covered.length < 5) return { qualified: false, reason: 'coverage' };
-  const withLeave = covered.filter((n) => n.diaryLeaveCount != null);
-  if (withLeave.length > 0) {
-    const agree = withLeave.filter((n) => n.diaryLeaveCount === n.deviceLeaveCount).length;
-    if (agree / withLeave.length < 0.8) return { qualified: false, reason: 'leave_count' };
-  }
-  const bucketChecks = covered
-    .map((n) => {
-      const sol = withinOneBucket(n.deviceSolMin, n.diarySolMin);
-      const waso = withinOneBucket(n.deviceWasoMin, n.diaryWasoMin);
-      if (sol == null && waso == null) return null;
-      return (sol ?? true) && (waso ?? true);
-    })
-    .filter((v): v is boolean => v != null);
-  if (bucketChecks.length > 0 && bucketChecks.filter(Boolean).length / bucketChecks.length < 0.7) {
+  const paired = covered.flatMap((n) => {
+    const sol = withinOneBucket(n.deviceSolMin, n.diarySolMin);
+    const waso = withinOneBucket(n.deviceWasoMin, n.diaryWasoMin);
+    if (sol == null || waso == null || n.diaryLeaveCount == null ||
+        !Number.isInteger(n.diaryLeaveCount) || !Number.isInteger(n.deviceLeaveCount) ||
+        n.diaryLeaveCount < 0 || n.deviceLeaveCount < 0) return [];
+    return [{ leave: n.diaryLeaveCount === n.deviceLeaveCount, sol, waso }];
+  });
+  if (paired.length < 5) return { qualified: false, reason: 'diary_comparison' };
+  if (paired.filter((n) => n.leave).length / paired.length < 0.8) return { qualified: false, reason: 'leave_count' };
+  if (paired.filter((n) => n.sol && n.waso).length / paired.length < 0.7) {
     return { qualified: false, reason: 'bucket_agreement' };
   }
   return { qualified: true, reason: null };

@@ -2,12 +2,13 @@ import { timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Context, Next } from 'hono';
 import { config } from '../config.js';
+import { requireAuth, type AuthVariables } from '../middleware/auth.js';
 import {
+  findRadarBinding,
   getLatestRealtime,
   getSleepReport,
-  listKnownDevices,
+  listOwnedRadarDevices,
   listSleepReports,
-  normalizeRadarMac,
   upsertRealtime,
   upsertReports,
   type RadarRealtimeInput,
@@ -15,7 +16,7 @@ import {
 } from '../services/radar.js';
 import { forwardRadarUploads } from '../services/radarMqtt.js';
 
-export const radarRoutes = new Hono();
+export const radarRoutes = new Hono<{ Variables: AuthVariables }>();
 
 function safeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a);
@@ -28,7 +29,7 @@ export function radarPushTokenOk(
   secret: string,
   input: { authorization?: string | null; queryToken?: string | null; pathToken?: string | null },
 ): boolean {
-  if (!secret) return true;
+  if (!secret.trim()) return false;
   const bearer = input.authorization?.startsWith('Bearer ') ? input.authorization.slice(7) : null;
   return [bearer, input.queryToken, input.pathToken].some((t) => !!t && safeEqual(t, secret));
 }
@@ -46,11 +47,14 @@ async function requireRadarPushAuth(c: Context, next: Next) {
   return c.json({ ret: 1, msg: 'unauthorized' }, 401);
 }
 
-function radarNumberQuery(c: Context): number | undefined {
-  const raw = c.req.query('radar');
-  if (!raw) return undefined;
-  const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 ? n : undefined;
+type RadarContext = Context<{ Variables: AuthVariables }>;
+
+function bindingForRequest(c: RadarContext) {
+  const auth = c.get('auth');
+  const radar = c.req.query('radar') ?? '1';
+  const mac = c.req.query('mac') ?? '';
+  if (auth.type !== 'user' || !/^[12]$/.test(radar)) return null;
+  return findRadarBinding(auth.sub, mac, Number(radar));
 }
 
 function mapRealtimeItem(raw: Record<string, unknown>): RadarRealtimeInput | null {
@@ -137,43 +141,49 @@ radarRoutes.post('/reportpost', requireRadarPushAuth, handleReportpost);
 radarRoutes.post('/reportpost/:token', requireRadarPushAuth, handleReportpost);
 
 /** App 查询最新实时数据（?radar=2 取双雷达设备的另一侧） */
-radarRoutes.get('/latest', async (c) => {
-  const mac = c.req.query('mac');
-  if (!mac) return c.json({ error: 'mac required' }, 400);
-
-  const data = await getLatestRealtime(normalizeRadarMac(mac), radarNumberQuery(c));
+radarRoutes.get('/latest', requireAuth, async (c) => {
+  const binding = await bindingForRequest(c);
+  if (!binding) return c.json({ error: 'not_bound' }, 404);
+  const data = await getLatestRealtime(binding.mac, binding.radar_number, binding.bound_at);
   if (!data) return c.json({ error: 'no data' }, 404);
   return c.json(data);
 });
 
 /** App 查询多日睡眠报告（趋势） */
-radarRoutes.get('/reports', async (c) => {
-  const mac = c.req.query('mac');
+radarRoutes.get('/reports', requireAuth, async (c) => {
+  const binding = await bindingForRequest(c);
+  if (!binding) return c.json({ error: 'not_bound' }, 404);
   const daysRaw = c.req.query('days') ?? '7';
-  if (!mac) return c.json({ error: 'mac required' }, 400);
-
-  const days = Number.parseInt(daysRaw, 10);
+  const days = Number(daysRaw);
   const reports = await listSleepReports(
-    normalizeRadarMac(mac),
-    Number.isFinite(days) ? days : 7,
-    radarNumberQuery(c),
+    binding.mac,
+    Number.isInteger(days) ? days : 7,
+    binding.radar_number,
+    binding.bound_at,
   );
   return c.json({ reports });
 });
 
 /** App 查询睡眠报告 */
-radarRoutes.get('/report', async (c) => {
-  const mac = c.req.query('mac');
+radarRoutes.get('/report', requireAuth, async (c) => {
+  const binding = await bindingForRequest(c);
+  if (!binding) return c.json({ error: 'not_bound' }, 404);
   const date = c.req.query('date');
-  if (!mac) return c.json({ error: 'mac required' }, 400);
-
-  const report = await getSleepReport(normalizeRadarMac(mac), date || undefined, radarNumberQuery(c));
+  if (date != null) {
+    const instant = Date.parse(`${date}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(instant) || new Date(instant).toISOString().slice(0, 10) !== date) {
+      return c.json({ error: 'invalid_date' }, 400);
+    }
+  }
+  const report = await getSleepReport(binding.mac, date, binding.radar_number, binding.bound_at);
   if (!report) return c.json({ error: 'no report' }, 404);
   return c.json(report);
 });
 
 /** App 扫描：列出后端已收到数据的雷达 MAC */
-radarRoutes.get('/my-devices', async (c) => {
-  const devices = await listKnownDevices();
+radarRoutes.get('/my-devices', requireAuth, async (c) => {
+  const auth = c.get('auth');
+  if (auth.type !== 'user') return c.json({ error: 'guest_not_allowed' }, 403);
+  const devices = await listOwnedRadarDevices(auth.sub);
   return c.json(devices);
 });

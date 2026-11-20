@@ -1,4 +1,4 @@
-import { query } from '../db/client.js';
+import { query, type SqlQuery } from '../db/client.js';
 import { sendViaProvider, type PushProviderName } from './pushProviders.js';
 
 /* ================================================================
@@ -73,11 +73,11 @@ export interface PushPayload {
   expiresAt?: Date;
 }
 
-export async function enqueuePush(payload: PushPayload) {
+export async function enqueuePush(payload: PushPayload, q: SqlQuery = query) {
   const category = payload.category ?? 'general';
   const expiresAt = payload.expiresAt ?? new Date(Date.now() + PUSH_CATEGORY_RULES[category].ttlSec * 1000);
   const data = { ...(payload.data ?? {}), category, ...(payload.eventId ? { eventId: payload.eventId } : {}) };
-  const result = await query(
+  const result = await q(
     `INSERT INTO push_queue (user_id, title, body, data_json, category, event_id, expires_at, status)
      VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
      ON CONFLICT (user_id, event_id) WHERE event_id IS NOT NULL DO NOTHING
@@ -93,9 +93,15 @@ export async function enqueuePush(payload: PushPayload) {
 
 export type PushGateDecision = { action: 'send' } | { action: 'defer'; until: Date } | { action: 'drop'; reason: string };
 
-export type PushGate = (input: { userId: string; category: PushCategory; now: Date; sentTodayNonExempt: number }) => Promise<PushGateDecision>;
+export type PushGate = (input: { userId: string; category: PushCategory; now: Date; sentTodayNonExempt: number; eventId?: string | null; data?: Record<string, unknown> | null }) => Promise<PushGateDecision>;
 
-let pushGate: PushGate = async () => ({ action: 'send' });
+let pushGate: PushGate = async ({ category }) => isNightPrompt(category)
+  ? { action: 'drop', reason: 'night_gate_unavailable' }
+  : { action: 'send' };
+
+function isNightPrompt(category: PushCategory): boolean {
+  return category === 'leave_bed_silent' || category === 'leave_bed_sound';
+}
 
 /** 计划模式的调度规则由 cbti 模块注册，避免推送服务反向依赖计划。 */
 export function setPushGate(gate: PushGate): void {
@@ -151,18 +157,26 @@ async function sentTodayNonExempt(userId: string): Promise<number> {
   return Number(rows[0]?.n ?? 0);
 }
 
-export async function dispatchPushQueue(now = new Date(), batchSize = 50): Promise<{ sent: number; failed: number; expired: number; deferred: number; dropped: number; skipped: number }> {
+export async function dispatchPushQueue(at?: Date, batchSize = 50): Promise<{ sent: number; failed: number; expired: number; deferred: number; dropped: number; skipped: number }> {
   const stats = { sent: 0, failed: 0, expired: 0, deferred: 0, dropped: 0, skipped: 0 };
-  const rows = await claimDuePushes(now, batchSize);
+  const rows = await claimDuePushes(at ?? new Date(), batchSize);
   for (const row of rows) {
     const category = (row.category in PUSH_CATEGORY_RULES ? row.category : 'general') as PushCategory;
     const rule = PUSH_CATEGORY_RULES[category];
-    if (row.expires_at && new Date(row.expires_at).getTime() < now.getTime()) {
+    const now = at ?? new Date();
+    const expiresAt = row.expires_at ? new Date(row.expires_at).getTime() : now.getTime() + rule.ttlSec * 1000;
+    if (expiresAt <= now.getTime()) {
       await finishPush(row.id, 'expired');
       stats.expired += 1;
       continue;
     }
-    const gate = await pushGate({ userId: row.user_id, category, now, sentTodayNonExempt: rule.exempt ? 0 : await sentTodayNonExempt(row.user_id) });
+    let gate: PushGateDecision;
+    try {
+      gate = await pushGate({ userId: row.user_id, category, now, sentTodayNonExempt: rule.exempt ? 0 : await sentTodayNonExempt(row.user_id), eventId: row.event_id, data: row.data_json });
+    } catch (err) {
+      if (!isNightPrompt(category)) throw err;
+      gate = { action: 'drop', reason: 'night_revalidation_failed' };
+    }
     if (gate.action === 'defer') {
       await query(`UPDATE push_queue SET status = 'pending', attempts = attempts - 1, next_attempt_at = $2 WHERE id = $1`, [row.id, gate.until]);
       stats.deferred += 1;
@@ -175,26 +189,35 @@ export async function dispatchPushQueue(now = new Date(), batchSize = 50): Promi
     }
 
     const { rows: devices } = await query<{ platform: 'android' | 'ios'; token: string; provider: PushProviderName | null; vendor: string | null }>(
-      `SELECT platform, token, provider, vendor FROM push_devices WHERE user_id = $1 ORDER BY updated_at DESC`,
-      [row.user_id],
+      `SELECT platform, token, provider, vendor FROM push_devices
+       WHERE user_id = $1 AND (NOT $2::boolean OR platform = 'android') ORDER BY updated_at DESC, id DESC`,
+      [row.user_id, isNightPrompt(category)],
     );
     if (devices.length === 0) {
       await finishPush(row.id, 'no_device');
       stats.skipped += 1;
       continue;
     }
+    const dispatchAt = at ?? new Date();
+    if (expiresAt <= dispatchAt.getTime()) {
+      await finishPush(row.id, 'expired');
+      stats.expired += 1;
+      continue;
+    }
     const message = {
       title: row.title,
       body: row.body,
       data: { ...(row.data_json ?? {}), pushId: row.id },
-      ttlSec: Math.max(1, Math.round(((row.expires_at ? new Date(row.expires_at).getTime() : now.getTime() + rule.ttlSec * 1000) - now.getTime()) / 1000)),
+      ttlSec: Math.max(1, Math.floor((expiresAt - dispatchAt.getTime()) / 1000)),
       silent: rule.silent,
       channelId: rule.channelId,
     };
     let ok: (typeof devices)[number] | null = null;
     const errors: string[] = [];
     let allSkipped = true;
-    for (const device of devices) {
+    // 夜间同一提醒只派一次。供应商报错可能发生在接收之后。
+    const targets = isNightPrompt(category) ? devices.slice(0, 1) : devices;
+    for (const device of targets) {
       const result = await sendViaProvider({ provider: device.provider ?? 'fcm', token: device.token, platform: device.platform }, message);
       if (result.status === 'sent') { ok = device; allSkipped = false; break; }
       if (result.status === 'failed') { allSkipped = false; errors.push(result.error); } else errors.push(result.reason);
@@ -209,6 +232,9 @@ export async function dispatchPushQueue(now = new Date(), batchSize = 50): Promi
     } else if (allSkipped) {
       await finishPush(row.id, 'skipped', { error: errors.join('; ').slice(0, 500) });
       stats.skipped += 1;
+    } else if (isNightPrompt(category)) {
+      await finishPush(row.id, 'delivery_unknown', { error: errors.join('; ').slice(0, 500) });
+      stats.failed += 1;
     } else if (row.attempts <= rule.maxRetries) {
       await finishPush(row.id, 'pending', { error: errors.join('; ').slice(0, 500), nextAttemptAt: new Date(now.getTime() + 60_000 * row.attempts) });
       stats.failed += 1;

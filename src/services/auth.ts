@@ -239,6 +239,8 @@ export async function deleteUserAccount(userId: string): Promise<boolean> {
       [userId],
     );
     await deleteUserCbtiData(q, userId);
+    await q(`DELETE FROM iot_device_bindings WHERE user_id = $1`, [userId]);
+    await q(`DELETE FROM radar_device_bindings WHERE user_id = $1`, [userId]);
     await q(`DELETE FROM push_devices WHERE user_id = $1`, [userId]);
   });
   return true;

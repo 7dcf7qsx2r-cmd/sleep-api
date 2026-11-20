@@ -313,6 +313,32 @@ describe('cis_ip sleep estimate', () => {
     assert.equal(got.awakeMinutes, 16, '中途起夜计为觉醒');
     assert.ok(got.awakenings >= 1);
   });
+
+  test('sparse and repeated epochs cannot make up a consecutive onset window', () => {
+    const start = Date.parse('2026-09-04T16:00:00Z');
+    const sparse = Array.from({ length: 30 }, (_, i) => epoch(start + i * 20 * 60_000));
+    const result = estimatePillowSleep([...sparse, ...sparse].reverse(), '2026-09-05', 'cis_ib');
+    assert.equal(result.sleepStart, null);
+    assert.equal(result.observedMinutes, 15);
+    assert.ok(result.coverage! < 0.1);
+    const interrupted = Array.from({ length: 30 }, (_, i) => epoch(start + (i < 15 ? i : i + 1) * EPOCH_MS));
+    assert.equal(estimatePillowSleep(interrupted, undefined, 'cis_ib').sleepStart, null);
+  });
+
+  test('keeps a short nap but selects the six-hour principal sleep after it', () => {
+    const start = Date.parse('2026-09-04T08:00:00Z');
+    const input = [
+      ...Array.from({ length: 30 }, (_, i) => epoch(start + i * EPOCH_MS)),
+      ...Array.from({ length: 120 }, (_, i) => epoch(start + (30 + i) * EPOCH_MS, { inBedRatio: 0 })),
+      ...Array.from({ length: 720 }, (_, i) => epoch(start + (150 + i) * EPOCH_MS)),
+    ];
+    const result = estimatePillowSleep(input, '2026-09-05', 'cis_ib');
+    assert.equal(result.durationMinutes, 360);
+    assert.equal(result.stageAvailability, 'unavailable');
+    assert.deepEqual(result.sessions?.map((s) => s.durationMinutes), [15, 360]);
+    assert.equal(result.principalSessionId, result.sessions?.[1]?.id);
+    assert.equal(result.awakeMinutes, 0);
+  });
 });
 
 describe('cis_ip epoch catch-up', { concurrency: false }, () => {

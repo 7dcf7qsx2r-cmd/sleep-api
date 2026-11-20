@@ -78,6 +78,15 @@ describe('离床、回床（连续 4 个 epoch）', () => {
     const r = detectTransitions(build([['asleep', 20], ['gap', 5]]));
     assert.equal(r.transitions.length, 0);
   });
+
+  test('断流后确认的新状态不能补造离床或回床，清醒计时重新开始', () => {
+    const afterGap = detectTransitions(build([['asleep', 20], ['gap', 3], ['out', 5]]));
+    assert.equal(afterGap.state, 'out_of_bed');
+    assert.deepEqual(afterGap.transitions, []);
+    const resumed = detectTransitions(build([['asleep', 20], ['gap', 3], ['asleep', 5]]));
+    assert.equal(resumed.inBedSinceMs, T0 + 23 * EPOCH_MS);
+    assert.deepEqual(resumed.transitions, []);
+  });
 });
 
 describe('躺着醒着多久', () => {
@@ -156,6 +165,14 @@ describe('资格与阈值', () => {
       evaluateQualification([...Array(3).fill(good), { ...good, diaryLeaveCount: 0 }, { ...good, diaryLeaveCount: 0 }]).reason,
       'leave_count',
     );
+  });
+
+  test('只统计五晚同时具备离床次数、SOL、WASO 的个人日记对照', () => {
+    const noDiary = { ...good, diaryLeaveCount: null, diarySolMin: null, diaryWasoMin: null };
+    const partial = { ...good, diaryWasoMin: null };
+    assert.equal(evaluateQualification(Array(6).fill(noDiary)).reason, 'diary_comparison');
+    assert.equal(evaluateQualification([...Array(4).fill(good), partial, noDiary]).reason, 'diary_comparison');
+    assert.equal(evaluateQualification(Array(5).fill({ ...good, diaryLeaveCount: 0, deviceLeaveCount: 0 })).qualified, true);
   });
 
   test('被吵醒 +5，最多 40；连续 7 次准 −5，最低 20', () => {

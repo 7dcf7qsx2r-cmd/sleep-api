@@ -11,6 +11,7 @@ import {
   listDiary,
   listNightEvents,
   listNightSummaries,
+  listNightFacts,
   listSettlements,
   recordNightEvents,
   runDueSettlement,
@@ -19,6 +20,9 @@ import {
   withdrawConsent,
 } from '../services/cbti/plans.js';
 import { getNightPrefill, getNightStatus } from '../services/cbti/nightMonitor.js';
+import { getCbtiDeviceCapabilities } from '../services/cbti/capabilities.js';
+import { getCbtiRuntime } from '../services/cbti/runtime.js';
+import { configureWakeSchedule, getWakeSchedule, getWakeCandidates, WakeScheduleError } from '../services/cbti/wakeSchedules.js';
 
 type Env = { Variables: AuthVariables };
 
@@ -38,6 +42,7 @@ async function handle<T>(c: Context<Env>, fn: (uid: string) => Promise<T>) {
     return c.json(await fn(uid) as object);
   } catch (err) {
     if (err instanceof CbtiError) return c.json({ error: err.code }, err.status);
+    if (err instanceof WakeScheduleError) return c.json({ error: err.code }, err.status);
     throw err;
   }
 }
@@ -47,8 +52,12 @@ const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const minutes = z.number().int().min(0).max(720);
 
 const deviceSchema = z.object({
-  kind: z.enum(['radar', 'cis_ib', 'cis_iswb', 'cis_ip', 'wearable']),
+  kind: z.enum(['radar', 'cis_ib', 'cis_iswb', 'cis_ip', 'wearable', 'unknown']),
   id: z.string().min(1).max(64),
+  productKey: z.string().max(128).optional(),
+  model: z.string().max(128).nullable().optional(),
+  adapterId: z.string().max(128).optional(),
+  role: z.enum(['primary_sleep', 'primary_vitals']).optional(),
   side: z.enum(['left', 'right', 'center']).optional(),
   sharedBed: z.boolean().optional(),
   radarNumber: z.number().int().min(0).max(8).optional(),
@@ -57,7 +66,17 @@ const deviceSchema = z.object({
 
 const safetyItem = z.enum(['bipolar_epilepsy', 'pregnant', 'apnea', 'shift_or_hazard', 'low_mood', 'self_harm']);
 
-cbtiRoutes.get('/plans/current', (c) => handle(c, (uid) => getCurrentPlan(uid)));
+cbtiRoutes.get('/plans/current', (c) => handle(c, (uid) => getCbtiRuntime(uid)));
+cbtiRoutes.get('/devices/capabilities', (c) => handle(c, (uid) => getCbtiDeviceCapabilities(uid)));
+cbtiRoutes.get('/wake', (c) => handle(c, (uid) => getWakeSchedule(uid)));
+cbtiRoutes.get('/wake/candidates', (c) => handle(c, async (uid) => ({ candidates: await getWakeCandidates(uid) })));
+cbtiRoutes.put('/wake', zValidator('json', z.object({
+  planId: z.string().uuid(), cycleId: z.number().int().positive(), expectedRevision: z.number().int().positive().optional(),
+  expectedScheduleVersion: z.number().int().positive().optional(), enabled: z.boolean(), takeoverConfirmed: z.boolean().optional(),
+  expectedDeviceConfigHash: z.string().max(128).optional(), target: z.object({
+    productKey: z.string().min(1).max(128), deviceId: z.string().min(1).max(64), side: z.union([z.literal(0), z.literal(1)]),
+  }).optional(),
+})), (c) => handle(c, (uid) => configureWakeSchedule(uid, c.req.valid('json'))));
 
 cbtiRoutes.post(
   '/plans',
@@ -97,8 +116,11 @@ const planAction = z.discriminatedUnion('action', [
 
 cbtiRoutes.patch(
   '/plans/current',
-  zValidator('json', planAction),
-  (c) => handle(c, async (uid) => ({ plan: await applyPlanAction(uid, c.req.valid('json')) })),
+  zValidator('json', planAction.and(z.object({ expectedRevision: z.number().int().positive().optional() }))),
+  (c) => handle(c, async (uid) => {
+    const { expectedRevision, ...action } = c.req.valid('json');
+    return { plan: await applyPlanAction(uid, action, undefined, expectedRevision) };
+  }),
 );
 
 cbtiRoutes.post('/consent/withdraw', (c) => handle(c, async (uid) => {
@@ -110,6 +132,8 @@ cbtiRoutes.put(
   '/diary/:nightDate',
   zValidator('param', z.object({ nightDate: isoDate })),
   zValidator('json', z.object({
+    planId: z.string().uuid().optional(),
+    cycleId: z.number().int().positive().optional(),
     bedTime: hm.nullable(),
     wakeTime: hm.nullable(),
     preLightsMin: minutes.nullable().optional(),
@@ -132,9 +156,23 @@ cbtiRoutes.put(
 
 cbtiRoutes.get('/diary', (c) => handle(c, async (uid) => ({ entries: await listDiary(uid) })));
 
+cbtiRoutes.get(
+  '/nights',
+  zValidator('query', z.object({
+    from: isoDate, to: isoDate,
+    planId: z.string().uuid().optional(), cycleId: z.coerce.number().int().positive().optional(),
+  })),
+  (c) => handle(c, (uid) => {
+    const { from, to, ...scope } = c.req.valid('query');
+    return listNightFacts(uid, from, to, scope);
+  }),
+);
+
 cbtiRoutes.post(
   '/night-events',
   zValidator('json', z.object({
+    planId: z.string().uuid().optional(),
+    cycleId: z.number().int().positive().optional(),
     events: z.array(z.object({
       eventId: z.string().min(8).max(96),
       nightDate: isoDate,
@@ -145,11 +183,11 @@ cbtiRoutes.post(
     })).min(1).max(50),
   })),
   (c) => handle(c, async (uid) => {
-    const { events } = c.req.valid('json');
+    const { events, planId, cycleId } = c.req.valid('json');
     const today = shanghaiToday();
     const bad = events.find((e) => e.nightDate > addCivilDays(today, 1) || e.nightDate < addCivilDays(today, -3));
     if (bad) throw new CbtiError('night_date_out_of_range', 422);
-    return { inserted: await recordNightEvents(uid, events) };
+    return { inserted: await recordNightEvents(uid, events, { planId, cycleId }) };
   }),
 );
 
@@ -171,11 +209,20 @@ cbtiRoutes.post(
   (c) => handle(c, (uid) => runDueSettlement(uid, c.req.valid('json').client ?? null)),
 );
 
-cbtiRoutes.get('/settlements', (c) => handle(c, async (uid) => ({ settlements: await listSettlements(uid) })));
+cbtiRoutes.get(
+  '/settlements',
+  zValidator('query', z.object({ cycleId: z.coerce.number().int().nonnegative().optional(), planId: z.string().uuid().optional() })),
+  (c) => handle(c, async (uid) => {
+    const { cycleId, planId } = c.req.valid('query');
+    return { settlements: await listSettlements(uid, cycleId, planId) };
+  }),
+);
 
 cbtiRoutes.post(
   '/questionnaires',
   zValidator('json', z.object({
+    planId: z.string().uuid().optional(),
+    cycleId: z.number().int().positive().optional(),
     kind: z.enum(['isi', 'ess']),
     phase: z.enum(['baseline', 'final']),
     answers: z.array(z.number().int().min(0).max(4)).min(7).max(8),

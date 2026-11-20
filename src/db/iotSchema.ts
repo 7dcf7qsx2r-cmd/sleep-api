@@ -27,6 +27,7 @@ export const IOT_MIGRATION_STATEMENTS = [
   `ALTER TABLE iot_device_bindings ADD COLUMN IF NOT EXISTS model TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_iot_bindings_user ON iot_device_bindings (user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_iot_bindings_sn ON iot_device_bindings (sn)`,
+  `CREATE TABLE IF NOT EXISTS iot_binding_locks (sn TEXT PRIMARY KEY)`,
   `CREATE TABLE IF NOT EXISTS iot_messages (
     id BIGSERIAL PRIMARY KEY,
     product_key TEXT NOT NULL,
@@ -103,4 +104,5 @@ export const IOT_MIGRATION_STATEMENTS = [
     computed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (sn, night_date)
   )`,
+  `ALTER TABLE iot_sleep_sessions ADD COLUMN IF NOT EXISTS evidence_json JSONB`,
 ];

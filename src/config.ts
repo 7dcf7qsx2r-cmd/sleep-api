@@ -54,8 +54,10 @@ export const config = {
   deepseekModel: process.env.DEEPSEEK_MODEL ?? 'deepseek-chat',
   siliconflowApiKey: process.env.SILICONFLOW_API_KEY ?? '',
   sentryDsn: process.env.SENTRY_DSN ?? '',
-  /** 厂商推送雷达数据时的 Bearer Token；留空则不校验（开发环境） */
+  /** 厂商推送雷达数据时的 Bearer Token；留空时拒绝推送。 */
   radarPushSecret: process.env.RADAR_PUSH_SECRET ?? '',
+  /** 仅在厂商确认无偏移时间对应的时区后配置，如 +08:00。 */
+  radarVendorUtcOffset: process.env.RADAR_VENDOR_UTC_OFFSET?.trim() ?? '',
   sms: {
     secretId: process.env.TENCENT_SMS_SECRET_ID ?? '',
     secretKey: process.env.TENCENT_SMS_SECRET_KEY ?? '',

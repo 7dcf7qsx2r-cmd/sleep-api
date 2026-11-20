@@ -29,27 +29,26 @@ export async function query<T extends pg.QueryResultRow = pg.QueryResultRow>(
   params?: unknown[],
 ): Promise<pg.QueryResult<T>> {
   if (config.usePglite) {
-    const db = await getPglite();
-    const result = await db.query<T>(text, params);
-    const affected = (result as { affectedRows?: number }).affectedRows;
-    return { ...result, rowCount: affected ?? result.rows.length } as unknown as pg.QueryResult<T>;
+    return queryPglite<T>(await getPglite(), text, params);
   }
   return pgPool!.query<T>(text, params);
 }
 
 export type SqlQuery = typeof query;
 
+async function queryPglite<T extends pg.QueryResultRow>(
+  connection: Pick<PGlite, 'query'>,
+  text: string,
+  params?: unknown[],
+): Promise<pg.QueryResult<T>> {
+  const result = await connection.query<T>(text, params);
+  return { ...result, rowCount: result.affectedRows ?? result.rows.length } as unknown as pg.QueryResult<T>;
+}
+
 export async function withTransaction<T>(fn: (q: SqlQuery) => Promise<T>): Promise<T> {
   if (config.usePglite) {
-    await query('BEGIN');
-    try {
-      const result = await fn(query);
-      await query('COMMIT');
-      return result;
-    } catch (err) {
-      await query('ROLLBACK').catch(() => undefined);
-      throw err;
-    }
+    const db = await getPglite();
+    return db.transaction((tx) => fn((text, params) => queryPglite(tx, text, params)));
   }
   const client = await pgPool!.connect();
   try {

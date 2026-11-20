@@ -168,6 +168,54 @@ export const CBTI_MIGRATION_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_radar_series_bucket ON radar_realtime_series (bucket_at)`,
 
   `ALTER TABLE cbti_plans ADD COLUMN IF NOT EXISTS night_profile_json JSONB NOT NULL DEFAULT '{}'`,
+  `ALTER TABLE cbti_plans ADD COLUMN IF NOT EXISTS cycle_id INT NOT NULL DEFAULT 1`,
+  `ALTER TABLE cbti_plans ADD COLUMN IF NOT EXISTS fact_policy_version INT NOT NULL DEFAULT 1`,
+  `CREATE TABLE IF NOT EXISTS cbti_plan_device_history (
+    plan_id UUID NOT NULL REFERENCES cbti_plans(id) ON DELETE CASCADE,
+    cycle_id INT NOT NULL,
+    effective_night_date DATE NOT NULL,
+    devices_json JSONB NOT NULL,
+    PRIMARY KEY (plan_id, cycle_id, effective_night_date)
+  )`,
+  `INSERT INTO cbti_plan_device_history (plan_id, cycle_id, effective_night_date, devices_json)
+   SELECT id, cycle_id, start_date, devices_json FROM cbti_plans
+   ON CONFLICT (plan_id, cycle_id, effective_night_date) DO NOTHING`,
+  `ALTER TABLE cbti_plans ADD COLUMN IF NOT EXISTS ess_final INT`,
+  `ALTER TABLE cbti_diary_entries ADD COLUMN IF NOT EXISTS cycle_id INT NOT NULL DEFAULT 1`,
+  `ALTER TABLE cbti_night_events ADD COLUMN IF NOT EXISTS cycle_id INT NOT NULL DEFAULT 1`,
+  `CREATE INDEX IF NOT EXISTS idx_cbti_night_events_cycle_night ON cbti_night_events (plan_id, cycle_id, night_date, occurred_at)`,
+  `ALTER TABLE cbti_questionnaires ADD COLUMN IF NOT EXISTS cycle_id INT NOT NULL DEFAULT 1`,
+  `ALTER TABLE cbti_settlements ADD COLUMN IF NOT EXISTS cycle_id INT NOT NULL DEFAULT 1`,
+  `ALTER TABLE cbti_settlements ADD COLUMN IF NOT EXISTS period_key TEXT GENERATED ALWAYS AS (
+    CASE WHEN kind = 'initial' THEN 'baseline' ELSE 'weekly:' || plan_day::text END
+  ) STORED`,
+  `ALTER TABLE cbti_settlements ADD COLUMN IF NOT EXISTS input_snapshot_json JSONB`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_cbti_settlements_cycle_period
+   ON cbti_settlements (plan_id, cycle_id, period_key)`,
+  `ALTER TABLE cbti_settlements DROP CONSTRAINT IF EXISTS cbti_settlements_plan_id_plan_day_key`,
+  `UPDATE cbti_settlements AS s SET cycle_id = 0
+   FROM cbti_plans AS p WHERE s.plan_id = p.id AND p.cycle_id = 1 AND s.cycle_id = 1
+   AND s.input_snapshot_json IS NULL AND s.night_date < p.start_date`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_cbti_questionnaires_cycle_phase
+   ON cbti_questionnaires (plan_id, cycle_id, kind, phase)`,
+  `ALTER TABLE cbti_questionnaires DROP CONSTRAINT IF EXISTS cbti_questionnaires_plan_id_kind_phase_key`,
+  `DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'cbti_diary_entries'::regclass AND conname = 'cbti_diary_entries_pkey') THEN
+      ALTER TABLE cbti_diary_entries DROP CONSTRAINT cbti_diary_entries_pkey,
+        ADD CONSTRAINT cbti_diary_entries_cycle_pkey PRIMARY KEY (plan_id, cycle_id, night_date);
+    END IF;
+  END $$`,
+  `UPDATE cbti_diary_entries AS d SET cycle_id = 0
+   FROM cbti_plans AS p WHERE d.plan_id = p.id AND p.cycle_id = 1 AND d.cycle_id = 1 AND d.night_date < p.start_date`,
+  `UPDATE cbti_night_events AS e SET cycle_id = 0
+   FROM cbti_plans AS p WHERE e.plan_id = p.id AND p.cycle_id = 1 AND e.cycle_id = 1 AND e.night_date < p.start_date`,
+  `CREATE TABLE IF NOT EXISTS cbti_plan_pauses (
+    plan_id UUID NOT NULL REFERENCES cbti_plans(id) ON DELETE CASCADE,
+    cycle_id INT NOT NULL,
+    paused_on DATE NOT NULL,
+    resumed_on DATE NOT NULL CHECK (resumed_on > paused_on),
+    PRIMARY KEY (plan_id, cycle_id, paused_on)
+  )`,
 
   `ALTER TABLE push_devices ADD COLUMN IF NOT EXISTS provider TEXT`,
   `ALTER TABLE push_devices ADD COLUMN IF NOT EXISTS vendor TEXT`,

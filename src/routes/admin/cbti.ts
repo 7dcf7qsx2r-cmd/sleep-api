@@ -21,7 +21,7 @@ adminCbtiRoutes.get('/flags', requireAdminPermission('dashboard:read'), async (c
 adminCbtiRoutes.put(
   '/flags/:key',
   requireAdminPermission('settings:admin'),
-  zValidator('param', z.object({ key: z.enum(['mode_kill_switch', 'leave_bed_prompts_off']) })),
+  zValidator('param', z.object({ key: z.enum(['mode_kill_switch', 'leave_bed_prompts_off', 'device_facts_enabled', 'hardware_wake_enabled']) })),
   zValidator('json', z.object({ enabled: z.boolean() })),
   async (c) => {
     const { key } = c.req.valid('param');

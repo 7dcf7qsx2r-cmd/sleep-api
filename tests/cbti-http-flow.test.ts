@@ -266,7 +266,7 @@ test('快进到第 7 天：问卷后完整轨，初始窗口 01:00', async () =>
       `INSERT INTO cbti_diary_entries
          (plan_id, user_id, night_date, bed_time, wake_time, sol_min, waso_min, ema_min, leave_count, sleepiness, client_updated_at)
        VALUES ($1,$2,$3,'23:30','07:00',45,45,0,1,1,$4)
-       ON CONFLICT (plan_id, night_date) DO UPDATE
+       ON CONFLICT (plan_id, cycle_id, night_date) DO UPDATE
          SET bed_time = '23:30', wake_time = '07:00', sol_min = 45, waso_min = 45, ema_min = 0, sleepiness = 1`,
       [planId, USER, night, `${night}T08:00:00+08:00`],
     );
@@ -317,7 +317,7 @@ test('第 14 天周结算以服务端为准；专家咨询带上窗口', async (
       `INSERT INTO cbti_diary_entries
          (plan_id, user_id, night_date, bed_time, wake_time, sol_min, waso_min, ema_min, leave_count, sleepiness, client_updated_at)
        VALUES ($1,$2,$3,'01:00','07:00',10,20,0,0,NULL,$4)
-       ON CONFLICT (plan_id, night_date) DO UPDATE
+       ON CONFLICT (plan_id, cycle_id, night_date) DO UPDATE
          SET bed_time = '01:00', wake_time = '07:00', sol_min = 10, waso_min = 20, ema_min = 0, sleepiness = NULL, special = NULL`,
       [planId, USER, night, `${night}T08:00:00+08:00`],
     );

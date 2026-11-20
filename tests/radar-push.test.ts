@@ -72,8 +72,8 @@ after(async () => {
 });
 
 describe('radar push token', () => {
-  test('no secret configured keeps the endpoint open', () => {
-    assert.equal(routes.radarPushTokenOk('', {}), true);
+  test('no secret configured rejects vendor pushes', () => {
+    assert.equal(routes.radarPushTokenOk('', {}), false);
   });
 
   test('accepts Bearer, ?token= or path token; rejects others', () => {
@@ -88,6 +88,16 @@ describe('radar push token', () => {
 });
 
 describe('radar storage', { concurrency: false }, () => {
+  test('source timestamps require an explicit offset or a verified vendor default', () => {
+    const now = Date.parse('2026-11-16T00:00:00Z');
+    const parse = (value: string, defaultOffset = '') => radar.parseRadarTimestamp(value, defaultOffset, now)?.toISOString() ?? null;
+    assert.equal(parse('2026-11-15 23:55:00+08:00'), '2026-11-15T15:55:00.000Z');
+    assert.equal(parse('2026-11-15 23:55:00', '+08:00'), '2026-11-15T15:55:00.000Z');
+    assert.equal(parse('2026-11-15 23:55:00'), null);
+    assert.equal(parse('2026-02-30 23:55:00+08:00'), null);
+    assert.equal(parse('2026-11-16T00:06:00Z'), null);
+  });
+
   test('migration upgrades the single-column primary key and is idempotent', async () => {
     for (let pass = 0; pass < 2; pass += 1) {
       for (const sql of RADAR_MIGRATION_STATEMENTS) await query(sql);
@@ -135,6 +145,22 @@ describe('radar storage', { concurrency: false }, () => {
     const left = await radar.listSleepReports('3C71BF2E9999', 90, 1);
     assert.deepEqual(left.map((r) => r.sleep_id), ['r-left']);
   });
+
+  test('late and untrusted packets do not replace newer realtime data; known samples use the same default side', async () => {
+    const mac = '3C71BF2E999B';
+    const latestAt = new Date(Date.now() - 20_000).toISOString();
+    const earlier = new Date(Date.now() - 70_000).toISOString();
+    await radar.upsertRealtime([
+      { mac, heartRate: 71, isbed: 1, timeStamp: latestAt },
+      { mac, heartRate: 59, isbed: 1, timeStamp: earlier },
+      { mac, heartRate: 99, isbed: 1, timeStamp: 'yesterday' },
+    ]);
+    assert.equal((await radar.getLatestRealtime(mac, 1))?.heartRate, 71);
+    const start = Date.now() - 120_000;
+    const end = Date.now();
+    assert.deepEqual((await radar.listRealtimeSeries(mac, start, end, 1)).map((row) => row.hrMean), [59, 71]);
+    assert.deepEqual(await radar.listRealtimeSeries(mac, start, end, 0), []);
+  });
 });
 
 describe('radar push routes', { concurrency: false }, () => {
@@ -161,5 +187,50 @@ describe('radar push routes', { concurrency: false }, () => {
 
     const wrongPath = await app.request('/api/radar/datapost/nope', { method: 'POST', body, headers });
     assert.equal(wrongPath.status, 401);
+  });
+
+  test('cloud reads require a valid user, the granted side, and data within the current binding', async () => {
+    const { Hono } = await import('hono');
+    const { signToken } = await import('../src/lib/jwt.js');
+    const { loadDeviceEpochs } = await import('../src/services/cbti/nightMonitor.js');
+    const app = new Hono().route('/api/radar', routes.radarRoutes);
+    await query(`CREATE TABLE users (id UUID PRIMARY KEY, status TEXT NOT NULL, deleted_at TIMESTAMPTZ)`);
+    const a = '00000000-0000-4000-8000-0000000000aa';
+    const b = '00000000-0000-4000-8000-0000000000bb';
+    await query(`INSERT INTO users (id, status) VALUES ($1, 'active'), ($2, 'active')`, [a, b]);
+    const bearer = async (sub: string) => ({ Authorization: `Bearer ${await signToken({ sub, type: 'user' })}` });
+    const headersA = await bearer(a);
+    const headersB = await bearer(b);
+    const mac = '3C71BF2E999A';
+    const latest = `/api/radar/latest?mac=${mac}`;
+    for (const route of [latest, `/api/radar/reports?mac=${mac}`, `/api/radar/report?mac=${mac}`, '/api/radar/my-devices']) {
+      assert.equal((await app.request(route)).status, 401);
+      assert.equal((await app.request(route, { headers: { Authorization: 'Bearer push-secret-1' } })).status, 401);
+    }
+    await query(`INSERT INTO radar_device_bindings (mac, radar_number, user_id, bound_at) VALUES ($1, 1, $2, NOW() - INTERVAL '12 hours'), ($1, 2, $3, NOW() - INTERVAL '12 hours')`, [mac, a, b]);
+    const before = new Date(Date.now() - 24 * 3600_000).toISOString();
+    const now = new Date().toISOString();
+    await radar.upsertRealtime([
+      { mac, radarNumber: 1, heartRate: 61, timeStamp: before, isbed: 1 },
+      { mac, radarNumber: 2, heartRate: 75, timeStamp: now, isbed: 1 },
+    ]);
+    assert.equal((await app.request(latest, { headers: headersA })).status, 404);
+    assert.equal((await app.request(`${latest}&radar=2`, { headers: headersA })).status, 404);
+    assert.equal((await app.request(latest, { headers: headersB })).status, 404);
+    const right = await app.request(`${latest}&radar=2`, { headers: headersB });
+    assert.equal(right.status, 200);
+    assert.equal((await right.json()).heartRate, 75);
+    assert.equal((await app.request(`${latest}&radar=2x`, { headers: headersB })).status, 404);
+    const allA = await app.request('/api/radar/my-devices', { headers: headersA });
+    assert.deepEqual((await allA.json()).map((item: { radarNumber: number }) => item.radarNumber), [1]);
+    await radar.upsertReports([
+      { sleep_id: 'old-grant-report', mac, radar_number: 1, sdate: before, edate: now },
+      { sleep_id: 'other-side-report', mac, radar_number: 2, sdate: now, edate: now },
+    ]);
+    assert.deepEqual(await (await app.request(`/api/radar/reports?mac=${mac}`, { headers: headersA })).json(), { reports: [] });
+    assert.equal((await app.request(`/api/radar/report?mac=${mac}&radar=2`, { headers: headersB })).status, 200);
+    assert.deepEqual(await loadDeviceEpochs(a, { id: mac, kind: 'radar', radarNumber: 2 }, Date.now() - 60_000, Date.now() + 30_000), []);
+    await query(`DELETE FROM radar_device_bindings WHERE mac = $1 AND radar_number = 2`, [mac]);
+    assert.equal((await app.request(`${latest}&radar=2`, { headers: headersB })).status, 404);
   });
 });

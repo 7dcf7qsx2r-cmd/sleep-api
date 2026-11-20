@@ -1,5 +1,5 @@
 import { query } from '../db/client.js';
-import { IotBindError, isValidIotSn, normalizeIotSn } from './iot.js';
+import { IotBindError, isValidIotSn, normalizeIotSn, requireOwnedIotBinding } from './iot.js';
 import {
   EPOCH_MS,
   IOT_SLEEP_TTL_DAYS,
@@ -55,16 +55,6 @@ function messageId(value: string | number | bigint): number {
   if (typeof value === 'bigint') return Number(value);
   if (typeof value === 'number') return value;
   return Number.parseInt(value, 10);
-}
-
-async function assertOwned(userId: string, sn: string): Promise<void> {
-  const { rows } = await query<{ user_id: string }>(
-    `SELECT user_id FROM iot_device_bindings WHERE sn = $1`,
-    [sn],
-  );
-  if (!rows[0] || rows[0].user_id !== userId) {
-    throw new IotBindError('not_found', '未绑定该设备');
-  }
 }
 
 function mapEpochRow(row: {
@@ -283,11 +273,11 @@ async function upsertSession(
     `INSERT INTO iot_sleep_sessions (
        sn, night_date, product_key, sleep_start, sleep_end,
        duration_minutes, deep_minutes, light_minutes, rem_minutes, awake_minutes,
-       awakenings, avg_heart_rate, avg_breath_rate, confidence, source, computed_at
+       awakenings, avg_heart_rate, avg_breath_rate, confidence, source, computed_at, evidence_json
      ) VALUES (
        $1, $2::date, $3, $4::timestamptz, $5::timestamptz,
        $6, $7, $8, $9, $10,
-       $11, $12, $13, $14, $15, NOW()
+       $11, $12, $13, $14, $15, NOW(), $16::jsonb
      )
      ON CONFLICT (sn, night_date) DO UPDATE SET
        sleep_start = EXCLUDED.sleep_start,
@@ -302,6 +292,7 @@ async function upsertSession(
        avg_breath_rate = EXCLUDED.avg_breath_rate,
        confidence = EXCLUDED.confidence,
        source = EXCLUDED.source,
+       evidence_json = EXCLUDED.evidence_json,
        computed_at = NOW()`,
     [
       sn,
@@ -319,6 +310,7 @@ async function upsertSession(
       estimate.avgBreathRate,
       estimate.confidence,
       estimate.source,
+      JSON.stringify(sleepEvidence(estimate)),
     ],
   );
 }
@@ -459,7 +451,7 @@ export function startIotSleepEpochLoop(): void {
   }, 5_000);
 }
 
-export async function listSleepEpochs(sn: string, nightDate: string): Promise<SleepEpochRow[]> {
+export async function listSleepEpochs(sn: string, nightDate: string, from?: Date): Promise<SleepEpochRow[]> {
   const { rows } = await query<{
     sn: string;
     epoch_start: Date | string;
@@ -490,10 +482,10 @@ export async function listSleepEpochs(sn: string, nightDate: string): Promise<Sl
             snore_count, snore_db_max, moving_flag, quality,
             resp_rate, resp_prom, resp_amp, actuating, p_left, p_right
      FROM iot_sleep_epochs
-     WHERE sn = $1 AND night_date = $2::date
+     WHERE sn = $1 AND night_date = $2::date AND ($3::timestamptz IS NULL OR epoch_start >= $3)
      ORDER BY epoch_start ASC
      LIMIT 4000`,
-    [sn, nightDate],
+    [sn, nightDate, from ?? null],
   );
   return rows.map(mapEpochRow);
 }
@@ -516,10 +508,11 @@ export async function getSleepSession(sn: string, nightDate: string): Promise<Pi
     confidence: string;
     source: string;
     computed_at: Date | string;
+    evidence_json: ReturnType<typeof sleepEvidence> | null;
   }>(
     `SELECT sn, night_date, product_key, sleep_start, sleep_end,
             duration_minutes, deep_minutes, light_minutes, rem_minutes, awake_minutes,
-            awakenings, avg_heart_rate, avg_breath_rate, confidence, source, computed_at
+            awakenings, avg_heart_rate, avg_breath_rate, confidence, source, computed_at, evidence_json
      FROM iot_sleep_sessions
      WHERE sn = $1 AND night_date = $2::date`,
     [sn, nightDate],
@@ -543,6 +536,7 @@ export async function getSleepSession(sn: string, nightDate: string): Promise<Pi
     confidence: row.confidence === 'medium' || row.confidence === 'high' ? row.confidence : 'low',
     source: isSleepProductKey(row.source) ? row.source : PILLOW_PRODUCT_KEY,
     computedAt: new Date(row.computed_at).toISOString(),
+    ...row.evidence_json,
   };
 }
 
@@ -597,6 +591,17 @@ export function serializeSleepEpochsWithDepth(rows: SleepEpochRow[]) {
   );
 }
 
+function sleepEvidence(session: PillowSleepEstimate) {
+  return {
+    algorithmVersion: session.algorithmVersion,
+    coverage: session.coverage,
+    observedMinutes: session.observedMinutes,
+    principalSessionId: session.principalSessionId,
+    sessions: session.sessions,
+    stageAvailability: session.stageAvailability,
+  };
+}
+
 export function serializeSleepSession(session: PillowSleepSession) {
   return {
     sn: session.sn,
@@ -615,6 +620,7 @@ export function serializeSleepSession(session: PillowSleepSession) {
     confidence: session.confidence,
     source: session.source,
     computedAt: session.computedAt,
+    ...sleepEvidence(session),
   };
 }
 
@@ -642,8 +648,8 @@ export async function getOwnedSleepEpochs(
   nightDate: string,
 ): Promise<ReturnType<typeof serializeSleepEpoch>[]> {
   const id = requireSn(sn);
-  await assertOwned(userId, id);
-  const rows = await listSleepEpochs(id, nightDate);
+  const { boundAt } = await requireOwnedIotBinding(userId, id);
+  const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + RESP_WINDOW_MS - EPOCH_MS));
   return serializeSleepEpochsWithDepth(rows);
 }
 
@@ -653,18 +659,13 @@ export async function getOwnedSleepSummary(
   nightDate: string,
 ): Promise<ReturnType<typeof serializeSleepSession> | null> {
   const id = requireSn(sn);
-  await assertOwned(userId, id);
-  let session = await getSleepSession(id, nightDate);
-  if (!session) {
-    const estimate = await recomputePillowNight(id, nightDate);
-    session = {
-      sn: id,
-      productKey: estimate.source,
-      computedAt: new Date().toISOString(),
-      ...estimate,
-    };
-  }
-  return serializeSleepSession(session);
+  const { boundAt } = await requireOwnedIotBinding(userId, id);
+  const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + RESP_WINDOW_MS - EPOCH_MS));
+  if (!rows.length) return null;
+  // The shared device summary can span a transfer; compute from only the readable epochs.
+  const key = rows[0]!.productKey;
+  const estimate = estimatePillowSleep(rows, nightDate, isSleepProductKey(key) ? key : await resolveProductKey(id));
+  return serializeSleepSession({ sn: id, productKey: estimate.source, computedAt: new Date().toISOString(), ...estimate });
 }
 
 export async function getWatchSleepEpochs(sn: string, nightDate: string) {

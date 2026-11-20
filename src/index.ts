@@ -6,6 +6,7 @@ import { startIotSleepEpochLoop } from './services/iotSleepEpochs.js';
 import { startPushDispatchLoop } from './services/push.js';
 import { registerCbtiPushGate } from './services/cbti/pushGate.js';
 import { startCbtiNightLoop } from './services/cbti/nightMonitor.js';
+import { startCbtiPlanWorker } from './services/cbti/planWorker.js';
 
 assertProductionConfig();
 
@@ -32,6 +33,7 @@ serve({
     startIotSleepEpochLoop();
     console.log('[sleep-api] cis_ip 30s sleep-epoch catch-up started');
     startCbtiNightLoop();
+    startCbtiPlanWorker();
     startPushDispatchLoop();
     console.log('[sleep-api] cbti night monitor and push dispatcher started');
   }

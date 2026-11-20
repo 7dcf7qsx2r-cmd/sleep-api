@@ -1,5 +1,6 @@
 import type { OwnerRef } from '../lib/owner.js';
 import { getBlob, upsertBlob } from './dataBlob.js';
+import { addCivilDays } from '../utils/civilDate.js';
 import {
   type SleepNight,
   nightDateToday,
@@ -26,8 +27,10 @@ export async function saveSleepNights(
 }
 
 export function getLastNight(nights: SleepNight[]): SleepNight | null {
-  if (!nights.length) return null;
-  return nights[nights.length - 1]!;
+  const today = nightDateToday();
+  return nights.reduce<SleepNight | null>((latest, night) =>
+    night.nightDate <= today && (night.durationMinutes > 0 || night.checkInAt) &&
+    (!latest || night.nightDate > latest.nightDate) ? night : latest, null);
 }
 
 export function hasMorningCheckInToday(nights: SleepNight[]): boolean {
@@ -46,11 +49,9 @@ export async function applyMorningCheckIn(
   owner: OwnerRef,
   input: MorningCheckInInput,
 ): Promise<{ night: SleepNight; version: number }> {
-  const { nights, version } = await loadSleepNights(owner);
   const today = nightDateToday();
   const now = new Date().toISOString();
-  const idx = nights.findIndex((n) => n.nightDate === today);
-  const base: SleepNight = idx >= 0 ? nights[idx]! : {
+  const emptyNight: SleepNight = {
     id: `night_${Date.now()}`,
     nightDate: today,
     score: 0,
@@ -65,32 +66,28 @@ export async function applyMorningCheckIn(
     version: 1,
   };
 
-  const updated: SleepNight = {
-    ...base,
-    subjectiveMood: input.subjectiveMood,
-    bedtimeBucket: input.bedtimeBucket,
-    morningTags: input.morningTags ?? [],
-    checkInAt: now,
-    primarySource: base.durationMinutes > 0 ? base.primarySource : 'user_self_report',
-    synthesizedAt: now,
-  };
-
-  const next = [...nights];
-  if (idx >= 0) next[idx] = updated;
-  else next.push(updated);
-
-  const saved = await saveSleepNights(owner, next, version);
-  if (!saved.ok) {
-    const retry = await loadSleepNights(owner);
-    const retryNext = [...retry.nights];
-    const ri = retryNext.findIndex((n) => n.nightDate === today);
-    if (ri >= 0) retryNext[ri] = updated;
-    else retryNext.push(updated);
-    const saved2 = await saveSleepNights(owner, retryNext, retry.version);
-    if (!saved2.ok) throw new Error('sleep_nights_conflict');
-    return { night: updated, version: saved2.version };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { nights, version } = await loadSleepNights(owner);
+    const idx = nights.findIndex((n) => n.nightDate === today);
+    const base = nights[idx] ?? emptyNight;
+    const updated: SleepNight = {
+      ...base,
+      subjectiveMood: input.subjectiveMood,
+      bedtimeBucket: input.bedtimeBucket ?? base.bedtimeBucket,
+      morningTags: input.morningTags ?? base.morningTags ?? [],
+      checkInAt: now,
+      version: (base.version ?? 0) + 1,
+    };
+    if (idx >= 0) nights[idx] = updated;
+    else nights.push(updated);
+    const saved = await saveSleepNights(owner, nights, version);
+    if (saved.ok) return { night: updated, version: saved.version };
   }
-  return { night: updated, version: saved.version };
+  throw new SleepNightsConflictError();
+}
+
+export class SleepNightsConflictError extends Error {
+  constructor() { super('sleep_nights_conflict'); }
 }
 
 const WEEKDAY = ['日', '一', '二', '三', '四', '五', '六'];
@@ -108,22 +105,18 @@ export interface WeekTimelineDay {
 export function buildRollingWeekTimeline(nights: SleepNight[]): WeekTimelineDay[] {
   const byDate = new Map(nights.map((n) => [n.nightDate, n]));
   const slots: WeekTimelineDay[] = [];
-  const today = new Date();
+  const today = nightDateToday();
 
   for (let offset = 6; offset >= 0; offset -= 1) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - offset);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    const nightDate = `${y}-${m}-${day}`;
+    const nightDate = addCivilDays(today, -offset);
+    const weekday = new Date(`${nightDate}T00:00:00Z`).getUTCDay();
     const rec = byDate.get(nightDate);
     slots.push({
       nightDate,
-      label: `${m}-${day}`,
-      weekday: WEEKDAY[d.getDay()]!,
+      label: nightDate.slice(5),
+      weekday: WEEKDAY[weekday]!,
       hasData: Boolean(rec && (rec.durationMinutes > 0 || rec.checkInAt)),
-      score: rec?.score,
+      score: rec && rec.primarySource !== 'user_self_report' && rec.durationMinutes > 0 && rec.score > 0 ? rec.score : undefined,
       durationHours: rec?.durationMinutes ? +(rec.durationMinutes / 60).toFixed(1) : undefined,
       checkedIn: Boolean(rec?.checkInAt),
     });

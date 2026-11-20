@@ -2,6 +2,9 @@ import { pathToFileURL } from 'node:url';
 import { closeDb, query } from './client.js';
 import { IOT_MIGRATION_STATEMENTS } from './iotSchema.js';
 import { CBTI_MIGRATION_STATEMENTS } from './cbtiSchema.js';
+import { CBTI_NIGHT_FACT_MIGRATION_STATEMENTS } from './cbtiNightFactSchema.js';
+import { CBTI_WORK_MIGRATION_STATEMENTS } from './cbtiWorkSchema.js';
+import { CBTI_WAKE_MIGRATION_STATEMENTS } from './cbtiWakeSchema.js';
 import { RADAR_MIGRATION_STATEMENTS } from './radarSchema.js';
 
 export const MIGRATION_STATEMENTS = [
@@ -714,6 +717,9 @@ export const MIGRATION_STATEMENTS = [
 
   // === 6 周睡眠节律计划 ===
   ...CBTI_MIGRATION_STATEMENTS,
+  ...CBTI_NIGHT_FACT_MIGRATION_STATEMENTS,
+  ...CBTI_WORK_MIGRATION_STATEMENTS,
+  ...CBTI_WAKE_MIGRATION_STATEMENTS,
 ];
 
 export async function runMigrations(): Promise<void> {

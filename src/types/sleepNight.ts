@@ -1,4 +1,5 @@
 /** 与 sleep-app-rn SleepNight 对齐（sync domain sleep_nights） */
+import { shanghaiToday } from '../utils/civilDate.js';
 export type SubjectiveMood = 1 | 2 | 3 | 4;
 export type BedtimeBucket = 'before_23' | '23_01' | 'after_01';
 
@@ -27,11 +28,7 @@ export interface SleepNight {
 }
 
 export function nightDateToday(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return shanghaiToday();
 }
 
 export function parseSleepNights(data: unknown): SleepNight[] {

@@ -89,6 +89,15 @@ export const STAGE_GAP_FILL_EPOCHS = 2;
 
 export type SleepConfidence = 'low' | 'medium' | 'high';
 export type EpochStage = 'off' | 'wake' | 'light' | 'deep' | 'rem' | 'unknown';
+export const IOT_SLEEP_ALGORITHM_VERSION = 2;
+
+interface SleepSessionEvidence {
+  id: string;
+  sleepStart: string;
+  sleepEnd: string;
+  durationMinutes: number;
+  ended: boolean;
+}
 
 export interface PillowSleepEstimate {
   nightDate: string;
@@ -104,6 +113,12 @@ export interface PillowSleepEstimate {
   avgBreathRate: number | null;
   confidence: SleepConfidence;
   source: SleepProductKey;
+  algorithmVersion?: number;
+  observedMinutes?: number;
+  coverage?: number;
+  principalSessionId?: string | null;
+  sessions?: SleepSessionEvidence[];
+  stageAvailability?: 'unavailable' | 'estimated';
 }
 
 export interface EpochStagePoint {
@@ -167,10 +182,10 @@ function emptyEstimate(nightDate: string, source: SleepProductKey): PillowSleepE
   };
 }
 
-function findOnsetIndex(epochs: SleepEpoch[]): number {
+function findOnsetIndex(epochs: SleepEpoch[], from = 0): number {
   let streak = 0;
   let start = 0;
-  for (let i = 0; i < epochs.length; i += 1) {
+  for (let i = from; i < epochs.length; i += 1) {
     const epoch = epochs[i]!;
     if (isInBedEpoch(epoch) && isQuiet(epoch)) {
       if (streak === 0) start = i;
@@ -263,11 +278,23 @@ function classifyMotionNight(
     epochStartMs: e.epochStartMs,
     stage: isInBedEpoch(e) ? 'wake' : 'off',
   }));
-  const onsetIdx = findOnsetIndex(ordered);
-  if (onsetIdx < 0) return { estimate: emptyEstimate(date, source), stages, method: 'motion' };
-
   const inBed = ordered.map(isInBedEpoch);
-  const wakeIdx = findWakeIndex(inBed, onsetIdx);
+  const candidates: Array<{ estimate: PillowSleepEstimate; ended: boolean }> = [];
+  let from = 0;
+  while (from < ordered.length) {
+    const onsetIdx = findOnsetIndex(ordered, from);
+    if (onsetIdx < 0) break;
+    const wakeIdx = findWakeIndex(inBed, onsetIdx);
+    candidates.push({ estimate: classifyMotionSession(ordered, date, source, stages, inBed, onsetIdx, wakeIdx), ended: wakeIdx < ordered.length });
+    from = Math.max(wakeIdx, onsetIdx + 1);
+  }
+  return { estimate: selectPrincipal(candidates, date, source), stages, method: 'motion' };
+}
+
+function classifyMotionSession(
+  ordered: SleepEpoch[], date: string, source: SleepProductKey, stages: EpochStagePoint[], inBed: boolean[],
+  onsetIdx: number, wakeIdx: number,
+): PillowSleepEstimate {
   const awake = ordered.map(() => false);
   const offBedAwakenings = markBouts(awake, onsetIdx, wakeIdx, (i) => !inBed[i], WASO_EPOCHS);
   const motionAwakenings = markBouts(
@@ -315,23 +342,32 @@ function classifyMotionNight(
 
   const durationMinutes = minutesFromEpochs(deep + light);
   return {
-    method: 'motion',
-    stages,
-    estimate: {
-      nightDate: date || ordered[onsetIdx]!.nightDate,
-      sleepStart: new Date(ordered[onsetIdx]!.epochStartMs).toISOString(),
-      sleepEnd: sleepEndIso(ordered, onsetIdx, wakeIdx),
-      durationMinutes,
-      deepMinutes: minutesFromEpochs(deep),
-      lightMinutes: minutesFromEpochs(light),
-      remMinutes: 0,
-      awakeMinutes: minutesFromEpochs(awakeCount),
-      awakenings: offBedAwakenings + motionAwakenings,
-      avgHeartRate: avg(hearts),
-      avgBreathRate: avg(breaths),
-      confidence: confidenceOf(wakeIdx === ordered.length, durationMinutes),
-      source,
-    },
+    nightDate: date || ordered[onsetIdx]!.nightDate,
+    sleepStart: new Date(ordered[onsetIdx]!.epochStartMs).toISOString(),
+    sleepEnd: sleepEndIso(ordered, onsetIdx, wakeIdx),
+    durationMinutes,
+    deepMinutes: minutesFromEpochs(deep),
+    lightMinutes: minutesFromEpochs(light),
+    remMinutes: 0,
+    awakeMinutes: minutesFromEpochs(awakeCount),
+    awakenings: offBedAwakenings + motionAwakenings,
+    avgHeartRate: avg(hearts),
+    avgBreathRate: avg(breaths),
+    confidence: confidenceOf(wakeIdx === ordered.length, durationMinutes),
+    source,
+  };
+}
+
+function selectPrincipal(candidates: Array<{ estimate: PillowSleepEstimate; ended: boolean }>, date: string, source: SleepProductKey) {
+  const tracked = candidates.flatMap(({ estimate, ended }) => estimate.sleepStart && estimate.sleepEnd && estimate.durationMinutes > 0
+    ? [{ estimate, session: { id: `${source}:${estimate.sleepStart}`, sleepStart: estimate.sleepStart, sleepEnd: estimate.sleepEnd, durationMinutes: estimate.durationMinutes, ended } }]
+    : []);
+  const best = [...tracked].sort((a, b) => b.session.durationMinutes - a.session.durationMinutes ||
+    Number(b.session.ended) - Number(a.session.ended) || a.session.sleepStart.localeCompare(b.session.sleepStart))[0];
+  return {
+    ...(best?.estimate ?? emptyEstimate(date, source)),
+    principalSessionId: best?.session.id ?? null,
+    sessions: tracked.map((item) => item.session),
   };
 }
 
@@ -545,18 +581,18 @@ function classifyRespiratoryNight(
   const toPoints = (stages: EpochStage[]): EpochStagePoint[] =>
     ordered.map((e, i) => ({ epochStartMs: e.epochStartMs, stage: stages[i]! }));
 
-  let best: { stages: EpochStage[]; estimate: PillowSleepEstimate } | null = null;
+  const candidates: Array<{ estimate: PillowSleepEstimate; ended: boolean }> = [];
+  const stages = baseStages();
   let from = 0;
   while (from < n) {
     const onsetIdx = findRespOnset(ordered, sig, from);
     if (onsetIdx < 0) break;
     const wakeIdx = findWakeIndex(contact, onsetIdx);
-    const session = classifyRespSession(ordered, sig, onsetIdx, wakeIdx, baseStages(), date, source);
-    if (!best || session.estimate.durationMinutes > best.estimate.durationMinutes) best = session;
+    const session = classifyRespSession(ordered, sig, onsetIdx, wakeIdx, stages, date, source);
+    candidates.push({ estimate: session.estimate, ended: wakeIdx < n });
     from = Math.max(wakeIdx, onsetIdx + 1);
   }
-  if (!best) return { estimate: emptyEstimate(date, source), stages: toPoints(baseStages()), method: 'respiration' };
-  return { estimate: best.estimate, stages: toPoints(best.stages), method: 'respiration' };
+  return { estimate: selectPrincipal(candidates, date, source), stages: toPoints(stages), method: 'respiration' };
 }
 
 function classifyRespSession(
@@ -672,13 +708,59 @@ export function classifyPillowNight(
   nightDate?: string,
   source: SleepProductKey = 'cis_ip',
 ): PillowNightClassification {
-  const ordered = [...epochs].sort((a, b) => a.epochStartMs - b.epochStartMs);
-  const date = nightDate ?? ordered[0]?.nightDate ?? '';
-  if (!ordered.length) return { estimate: emptyEstimate(date, source), stages: [], method: 'motion' };
-  if (source === 'cis_ip' && hasRespirationFeatures(ordered)) {
-    return classifyRespiratoryNight(ordered, date, source);
+  const byTime = new Map<number, SleepEpoch>();
+  for (const epoch of epochs) {
+    if (!Number.isSafeInteger(epoch.epochStartMs) || Math.abs(epoch.epochStartMs) > 8_640_000_000_000_000) continue;
+    const prior = byTime.get(epoch.epochStartMs);
+    if (!prior || (isUsable(epoch) && (!isUsable(prior) || epoch.sampleCount > prior.sampleCount))) {
+      byTime.set(epoch.epochStartMs, epoch);
+    }
   }
-  return classifyMotionNight(ordered, date, source);
+  const ordered = [...byTime.values()].sort((a, b) => a.epochStartMs - b.epochStartMs);
+  const date = nightDate ?? ordered[0]?.nightDate ?? '';
+  const blocks: SleepEpoch[][] = [];
+  let block: SleepEpoch[] = [];
+  let observed = 0;
+  const stageByTime = new Map<number, EpochStage>();
+  for (const epoch of ordered) {
+    const prev = block[block.length - 1];
+    if (block.length && (!isUsable(epoch) || epoch.epochStartMs - prev!.epochStartMs !== EPOCH_MS)) {
+      blocks.push(block);
+      block = [];
+    }
+    if (isUsable(epoch)) {
+      block.push(epoch);
+      observed += 1;
+    } else {
+      stageByTime.set(epoch.epochStartMs, 'unknown');
+    }
+  }
+  if (block.length) blocks.push(block);
+
+  const parts = blocks.map((segment) => source === 'cis_ip' && hasRespirationFeatures(segment)
+    ? classifyRespiratoryNight(segment, date, source)
+    : classifyMotionNight(segment, date, source));
+  for (const part of parts) for (const stage of part.stages) stageByTime.set(stage.epochStartMs, stage.stage);
+  const primary = parts.filter((part) => part.estimate.durationMinutes > 0).sort((a, b) =>
+    b.estimate.durationMinutes - a.estimate.durationMinutes ||
+    Number(b.estimate.sessions?.find((s) => s.id === b.estimate.principalSessionId)?.ended ?? false) -
+    Number(a.estimate.sessions?.find((s) => s.id === a.estimate.principalSessionId)?.ended ?? false) ||
+    String(a.estimate.sleepStart).localeCompare(String(b.estimate.sleepStart)))[0];
+  const first = ordered[0]?.epochStartMs;
+  const last = ordered[ordered.length - 1]?.epochStartMs;
+  const expected = first != null && last != null ? 1 + Math.floor((last - first) / EPOCH_MS) : 0;
+  const coverage = expected > 0 ? Math.min(1, observed / expected) : 0;
+  const estimate = primary?.estimate ?? emptyEstimate(date, source);
+  const stages = [...stageByTime].sort(([a], [b]) => a - b).map(([epochStartMs, stage]) => ({ epochStartMs, stage }));
+  return {
+    method: primary?.method ?? 'motion', stages,
+    estimate: { ...estimate, algorithmVersion: IOT_SLEEP_ALGORITHM_VERSION, coverage, observedMinutes: observed / 2,
+      confidence: coverage < 0.9 ? 'low' : estimate.confidence,
+      stageAvailability: primary?.method === 'respiration' ? 'estimated' : 'unavailable',
+      principalSessionId: estimate.principalSessionId ?? null,
+      sessions: parts.flatMap((part) => part.estimate.sessions ?? []),
+    },
+  };
 }
 
 export function estimatePillowSleep(

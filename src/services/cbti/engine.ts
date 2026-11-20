@@ -5,7 +5,7 @@
  * 改规则时同时改两边，并提升 CBTI_ENGINE_VERSION。
  */
 
-export const CBTI_ENGINE_VERSION = 'cbti-rules-1';
+export const CBTI_ENGINE_VERSION = 'cbti-rules-3';
 
 export const TIB_FLOOR_MIN = 330;
 export const TIB_HARD_CEILING_MIN = 540;
@@ -63,6 +63,8 @@ export interface CbtiDiaryCore {
   /** 0 不困 … 4 撑不住 */
   sleepiness?: number | null;
   special?: CbtiSpecialReason | null;
+  /** 仅由服务端通过准入的同一设备会话提供；不接受日记客户端自报。 */
+  deviceMetrics?: { tibMin: number; tstMin: number };
 }
 
 export interface CbtiNightMetrics {
@@ -165,12 +167,34 @@ export function hasRequiredFields(entry: CbtiDiaryCore): boolean {
 }
 
 export function nightMetrics(entry: CbtiDiaryCore): CbtiNightMetrics | null {
+  if (entry.deviceMetrics) {
+    const { tibMin, tstMin } = entry.deviceMetrics;
+    if (!Number.isFinite(tibMin) || tibMin < 60 || tibMin > 1080
+      || !Number.isFinite(tstMin) || tstMin < 0 || tstMin > tibMin
+      || !entry.bedTime || !entry.wakeTime) return null;
+    const clockTib = timeInBedMinutes(entry.bedTime, entry.wakeTime);
+    if (!Number.isFinite(clockTib) || Math.abs(clockTib - tibMin) > 1) return null;
+    const awake = [entry.preLightsMin, entry.solMin, entry.wasoMin, entry.emaMin];
+    if (awake.some((value) => value != null && (!Number.isFinite(value) || value < 0))) return null;
+    if (awake.reduce<number>((sum, value) => sum + (value ?? 0), 0) > tibMin - tstMin + 1) return null;
+    return { tibMin, tstMin, se: tstMin / tibMin };
+  }
   if (!hasRequiredFields(entry)) return null;
   const tibMin = timeInBedMinutes(entry.bedTime!, entry.wakeTime!);
-  if (!Number.isFinite(tibMin) || tibMin < 60 || tibMin > 18 * 60) return null;
+  if (diaryTimelineError(entry)) return null;
   const awake = (entry.preLightsMin ?? 0) + entry.solMin! + entry.wasoMin! + entry.emaMin!;
-  const tstMin = Math.max(0, tibMin - awake);
+  const tstMin = tibMin - awake;
   return { tibMin, tstMin, se: tstMin / tibMin };
+}
+
+export function diaryTimelineError(entry: Pick<CbtiDiaryCore, 'bedTime' | 'wakeTime' | 'preLightsMin' | 'solMin' | 'wasoMin' | 'emaMin'>) {
+  const durations = [entry.preLightsMin, entry.solMin, entry.wasoMin, entry.emaMin];
+  if (durations.some((m) => m != null && (!Number.isFinite(m) || m < 0))) return 'invalid_awake_minutes';
+  if (!entry.bedTime || !entry.wakeTime) return null;
+  const tib = timeInBedMinutes(entry.bedTime, entry.wakeTime);
+  if (!Number.isFinite(tib) || tib < 60 || tib > 18 * 60) return 'invalid_bed_window';
+  const awake = durations.reduce<number>((sum, m) => sum + (m ?? 0), 0);
+  return awake > tib ? 'awake_exceeds_time_in_bed' : null;
 }
 
 /** 有效夜：五项必填齐全、口径合理、未标特殊夜。 */
@@ -233,8 +257,10 @@ export interface CbtiPeriodStats {
   avgTstMin: number;
   /** 0–1；按总睡着 ÷ 总卧床 */
   se: number;
-  avgSolMin: number;
-  avgWasoMin: number;
+  avgSolMin: number | null;
+  avgWasoMin: number | null;
+  solSamples: number;
+  wasoSamples: number;
   sleepinessAvg: number | null;
   keptWakeNights: number;
   specialNights: number;
@@ -249,6 +275,8 @@ export function periodStats(entries: CbtiDiaryCore[], window: CbtiWindow): CbtiP
     .map((e) => e.sleepiness)
     .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
   const n = valid.length;
+  const sol = valid.map((entry) => entry.solMin).filter((value): value is number => value != null && Number.isFinite(value));
+  const waso = valid.map((entry) => entry.wasoMin).filter((value): value is number => value != null && Number.isFinite(value));
   return {
     nights: entries.length,
     validNights: n,
@@ -256,8 +284,10 @@ export function periodStats(entries: CbtiDiaryCore[], window: CbtiWindow): CbtiP
     avgTibMin: n ? sumTib / n : 0,
     avgTstMin: n ? sumTst / n : 0,
     se: sumTib > 0 ? sumTst / sumTib : 0,
-    avgSolMin: n ? valid.reduce((s, e) => s + (e.solMin ?? 0), 0) / n : 0,
-    avgWasoMin: n ? valid.reduce((s, e) => s + (e.wasoMin ?? 0), 0) / n : 0,
+    avgSolMin: sol.length ? sol.reduce((sum, value) => sum + value, 0) / sol.length : null,
+    avgWasoMin: waso.length ? waso.reduce((sum, value) => sum + value, 0) / waso.length : null,
+    solSamples: sol.length,
+    wasoSamples: waso.length,
     sleepinessAvg: sleepiness.length ? sleepiness.reduce((a, b) => a + b, 0) / sleepiness.length : null,
     keptWakeNights: entries.filter((e) => keptWakeAnchor(e, window.wakeAnchor)).length,
     specialNights: entries.filter((e) => Boolean(e.special)).length,
@@ -376,9 +406,10 @@ export function evaluateBaseline(
   startDate: string,
   planDay: number,
   wakeAnchor: string,
+  closingNightDate?: string,
 ): CbtiBaselineResult {
   const lastDay = Math.min(planDay, BASELINE_MAX_DAYS);
-  const end = addCivilDays(startDate, lastDay - 1);
+  const end = closingNightDate ?? addCivilDays(startDate, lastDay - 1);
   const inBaseline = entries.filter((e) => e.nightDate >= startDate && e.nightDate <= end);
   const stats = periodStats(inBaseline, { wakeAnchor, earliestBedTime: null });
   const avgBedTime = averageBedTime(inBaseline.filter(isValidNight).map((e) => e.bedTime!));
@@ -417,6 +448,7 @@ export function initialWindow(input: {
    ================================================================ */
 
 export type CbtiSettlementReason =
+  | 'missing_sleepiness'
   | 'insufficient_nights'
   | 'low_adherence'
   | 'short_sleep'
@@ -439,10 +471,11 @@ export interface CbtiSettlementResult {
   suggestions: CbtiSuggestion[];
 }
 
-function settlementDelta(stats: CbtiPeriodStats): { reason: CbtiSettlementReason; delta: number; suggestions: CbtiSuggestion[] } {
+function settlementDelta(stats: CbtiPeriodStats, requireSleepiness = false): { reason: CbtiSettlementReason; delta: number; suggestions: CbtiSuggestion[] } {
   if (stats.validNights < MIN_VALID_NIGHTS) return { reason: 'insufficient_nights', delta: 0, suggestions: ['backfill'] };
   if (stats.adherentNights < stats.validNights / 2) return { reason: 'low_adherence', delta: 0, suggestions: [] };
   if (stats.avgTstMin < SHORT_SLEEP_MIN) return { reason: 'short_sleep', delta: 0, suggestions: ['offer_gentle'] };
+  if (requireSleepiness && stats.sleepinessAvg == null) return { reason: 'missing_sleepiness', delta: 0, suggestions: [] };
   if (stats.sleepinessAvg != null && stats.sleepinessAvg >= 3) {
     return { reason: 'sleepy', delta: stats.se >= 0.85 ? 15 : 0, suggestions: ['offer_gentle', 'offer_pause'] };
   }
@@ -458,13 +491,14 @@ export function settleWeek(input: {
   prescribedTibMin: number;
   baselineTibMin: number | null;
   wakeAnchor: string;
+  requireSleepiness?: boolean;
 }): CbtiSettlementResult {
   const window: CbtiWindow = {
     wakeAnchor: input.wakeAnchor,
     earliestBedTime: earliestBedFor(input.wakeAnchor, input.prescribedTibMin),
   };
   const stats = periodStats(rollingWindow(input.entries, input.settlementNightDate), window);
-  const { reason, delta, suggestions } = settlementDelta(stats);
+  const { reason, delta, suggestions } = settlementDelta(stats, input.requireSleepiness);
   const newTibMin = delta === 0 ? input.prescribedTibMin : clampTib(input.prescribedTibMin + delta, input.baselineTibMin);
   return {
     engineVersion: CBTI_ENGINE_VERSION,

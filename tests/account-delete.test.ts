@@ -71,6 +71,8 @@ before(async () => {
     `CREATE TABLE cbti_consents (id UUID PRIMARY KEY, user_id UUID NOT NULL)`,
     `CREATE TABLE cbti_night_summaries (user_id UUID NOT NULL, night_date DATE NOT NULL)`,
     `CREATE TABLE push_devices (user_id UUID NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL)`,
+    `CREATE TABLE iot_device_bindings (sn TEXT PRIMARY KEY, user_id UUID NOT NULL)`,
+    `CREATE TABLE radar_device_bindings (mac TEXT PRIMARY KEY, user_id UUID NOT NULL)`,
   ]) {
     await query(sql);
   }
@@ -92,6 +94,8 @@ before(async () => {
   await query(`INSERT INTO cbti_plans (id, user_id) VALUES ('00000000-0000-4000-8000-0000000000e1', $1)`, [USER_ID]);
   await query(`INSERT INTO cbti_night_summaries (user_id, night_date) VALUES ($1, '2026-10-01')`, [USER_ID]);
   await query(`INSERT INTO push_devices (user_id, platform, token) VALUES ($1, 'android', 'token-to-delete')`, [USER_ID]);
+  await query(`INSERT INTO iot_device_bindings (sn, user_id) VALUES ('FIXTURE0001', $1)`, [USER_ID]);
+  await query(`INSERT INTO radar_device_bindings (mac, user_id) VALUES ('000000000001', $1)`, [USER_ID]);
 });
 
 after(async () => {
@@ -129,7 +133,7 @@ test('注销后不可再取到账号资料，手机号可重新注册', async ()
   );
   assert.equal(blobs.rows.length, 0);
 
-  for (const table of ['cbti_plans', 'cbti_night_summaries', 'push_devices']) {
+  for (const table of ['cbti_plans', 'cbti_night_summaries', 'push_devices', 'iot_device_bindings', 'radar_device_bindings']) {
     const left = await query(`SELECT 1 FROM ${table} WHERE user_id = $1`, [USER_ID]);
     assert.equal(left.rows.length, 0, `${table} cleared`);
   }

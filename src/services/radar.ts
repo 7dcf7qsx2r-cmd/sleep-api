@@ -1,7 +1,20 @@
-import { query } from '../db/client.js';
+import { query, type SqlQuery } from '../db/client.js';
+import { config } from '../config.js';
 
 export function normalizeRadarMac(mac: string): string {
   return mac.replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
+}
+
+/** No inferred ownership from a matching scan result or device address. */
+export async function findRadarBinding(userId: string, mac: string, side = 1, q: SqlQuery = query) {
+  const id = normalizeRadarMac(mac);
+  if (!/^[0-9A-F]{12}$/.test(id) || (side !== 1 && side !== 2)) return null;
+  const { rows } = await q<{ mac: string; radar_number: number; bound_at: Date }>(
+    `SELECT mac, radar_number, bound_at FROM radar_device_bindings
+     WHERE user_id = $1 AND mac = $2 AND radar_number = $3`,
+    [userId, id, side],
+  );
+  return rows[0] ?? null;
 }
 
 /** 厂商 radarNumber：1 = 雷达一（默认），2 = 双雷达设备的另一侧 */
@@ -43,17 +56,28 @@ export interface RadarReportInput {
   raw?: Record<string, unknown>;
 }
 
-function parseTimestamp(value?: string): Date | null {
-  if (!value) return null;
-  const d = new Date(value.replace(' ', 'T'));
-  return Number.isNaN(d.getTime()) ? null : d;
+export function parseRadarTimestamp(value?: string, legacyOffset = config.radarVendorUtcOffset, now = Date.now()): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?(Z|[+-]\d{2}:?\d{2})?$/.exec(value?.trim() ?? '');
+  if (!match) return null;
+  const [, ys, ms, ds, hs, mins, ss, fraction, offset] = match;
+  const [y, m, d, h, minute, s] = [ys, ms, ds, hs, mins, ss].map(Number);
+  if (y! < 1970 || h! > 23 || minute! > 59 || s! > 59) return null;
+  const civil = new Date(Date.UTC(y!, m! - 1, d!));
+  if (civil.getUTCFullYear() !== y || civil.getUTCMonth() + 1 !== m || civil.getUTCDate() !== d) return null;
+  const zone = offset ?? legacyOffset;
+  if (!/^(Z|[+-](?:0\d|1[0-3]):?[0-5]\d|[+-]14:?00)$/.test(zone)) return null;
+  const parsed = new Date(`${ys}-${ms}-${ds}T${hs}:${mins}:${ss}${fraction ?? ''}${zone}`);
+  return Number.isFinite(parsed.getTime()) && parsed.getTime() <= now + 5 * 60_000 ? parsed : null;
 }
 
 export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<number> {
   let stored = 0;
   for (const item of items) {
     const mac = normalizeRadarMac(item.mac);
-    if (!mac) continue;
+    if (!/^[0-9A-F]{12}$/.test(mac)) continue;
+    const side = item.radarNumber ?? 1;
+    if (side !== 1 && side !== 2) continue;
+    const sourceAt = parseRadarTimestamp(item.timeStamp);
 
     await query(
       `INSERT INTO radar_realtime_latest (
@@ -68,21 +92,23 @@ export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<numbe
         online = EXCLUDED.online,
         time_stamp = EXCLUDED.time_stamp,
         raw_json = EXCLUDED.raw_json,
-        updated_at = NOW()`,
+        updated_at = NOW()
+      WHERE EXCLUDED.time_stamp IS NOT NULL
+        AND (radar_realtime_latest.time_stamp IS NULL OR EXCLUDED.time_stamp > radar_realtime_latest.time_stamp)`,
       [
         mac,
-        normalizeRadarNumber(item.radarNumber),
+        side,
         item.heartRate ?? null,
         item.respiratoryRate ?? null,
         item.isbed ?? null,
         item.signal ?? null,
         item.alarmType ?? null,
         item.online ?? null,
-        parseTimestamp(item.timeStamp),
+        sourceAt,
         JSON.stringify(item.raw ?? {}),
       ],
     );
-    await appendRealtimeSeries(mac, item);
+    if (sourceAt) await appendRealtimeSeries(mac, side, sourceAt, item);
     stored++;
   }
   return stored;
@@ -98,8 +124,7 @@ function radarBedState(isbed: number | undefined): 'in' | 'out' | 'unknown' {
   return 'unknown';
 }
 
-async function appendRealtimeSeries(mac: string, item: RadarRealtimeInput): Promise<void> {
-  const at = parseTimestamp(item.timeStamp) ?? new Date();
+async function appendRealtimeSeries(mac: string, side: number, at: Date, item: RadarRealtimeInput): Promise<void> {
   const bucket = new Date(Math.floor(at.getTime() / RADAR_SERIES_BUCKET_MS) * RADAR_SERIES_BUCKET_MS);
   const bed = radarBedState(item.isbed);
   const hr = bed === 'in' && item.heartRate && item.heartRate > 0 ? item.heartRate : null;
@@ -121,7 +146,7 @@ async function appendRealtimeSeries(mac: string, item: RadarRealtimeInput): Prom
          rr_sum = radar_realtime_series.rr_sum + EXCLUDED.rr_sum,
          rr_sq = radar_realtime_series.rr_sq + EXCLUDED.rr_sq`,
       [
-        mac, item.radarNumber ?? 0, bucket,
+        mac, side, bucket,
         bed === 'in' ? 1 : 0, bed === 'unknown' ? 1 : 0,
         hr == null ? 0 : 1, hr ?? 0, hr == null ? 0 : hr * hr,
         rr == null ? 0 : 1, rr ?? 0, rr == null ? 0 : rr * rr,
@@ -148,8 +173,8 @@ function meanStd(n: number, sum: number, sq: number): { mean: number | null; std
   return { mean, std: n > 1 ? Math.sqrt(variance) : null };
 }
 
-export async function listRealtimeSeries(mac: string, fromMs: number, toMs: number, radarNumber?: number): Promise<RadarSeriesEpoch[]> {
-  const { rows } = await query<{
+export async function listRealtimeSeries(mac: string, fromMs: number, toMs: number, radarNumber?: number, q: SqlQuery = query): Promise<RadarSeriesEpoch[]> {
+  const { rows } = await q<{
     bucket_at: Date | string;
     samples: number;
     in_bed_samples: number;
@@ -226,8 +251,8 @@ export async function upsertReports(items: RadarReportInput[]): Promise<number> 
         item.rem_time ?? null,
         item.wake_time ?? null,
         item.sleep_score ?? null,
-        parseTimestamp(item.sdate),
-        parseTimestamp(item.edate),
+        parseRadarTimestamp(item.sdate),
+        parseRadarTimestamp(item.edate),
         JSON.stringify(item.assess_result ?? null),
         JSON.stringify(item.heartlist ?? null),
         JSON.stringify(item.resplist ?? null),
@@ -280,15 +305,16 @@ function serializeRealtime(row: RealtimeRow) {
  * 最新实时数据。指定 radarNumber 时只返回那一侧；
  * 否则返回雷达一（没有则取最近更新的一侧），并在 radars 里附上所有侧。
  */
-export async function getLatestRealtime(mac: string, radarNumber?: number) {
+export async function getLatestRealtime(mac: string, radarNumber?: number, boundAt?: Date) {
   const norm = normalizeRadarMac(mac);
   const { rows } = await query<RealtimeRow>(
     `SELECT mac, radar_number, heart_rate, respiratory_rate, isbed, signal, alarm_type, online,
             time_stamp, raw_json, updated_at
      FROM radar_realtime_latest
      WHERE mac = $1 AND ($2::int IS NULL OR radar_number = $2)
+       AND ($3::timestamptz IS NULL OR (time_stamp >= $3 AND updated_at >= $3))
      ORDER BY radar_number ASC`,
-    [norm, radarNumber ?? null],
+    [norm, radarNumber ?? null, boundAt ?? null],
   );
   if (!rows.length) return null;
   const radars = rows.map(serializeRealtime);
@@ -297,19 +323,20 @@ export async function getLatestRealtime(mac: string, radarNumber?: number) {
   return { ...primary, radars };
 }
 
-export async function getSleepReport(mac: string, date?: string, radarNumber?: number) {
+export async function getSleepReport(mac: string, date?: string, radarNumber?: number, boundAt?: Date) {
   const norm = normalizeRadarMac(mac);
   let sql = `SELECT sleep_id, mac, radar_number, inbed_time, outbed_time, deep_sleeptime, light_sleeptime, rem_time,
                     wake_time, sleep_score, sdate, edate, assess_json, heartlist_json, resplist_json, datelist_json,
                     created_at
-             FROM radar_sleep_reports WHERE mac = $1 AND ($2::int IS NULL OR radar_number = $2)`;
-  const params: unknown[] = [norm, radarNumber ?? null];
+             FROM radar_sleep_reports WHERE mac = $1 AND ($2::int IS NULL OR radar_number = $2)
+               AND ($3::timestamptz IS NULL OR (sdate >= $3 AND edate >= sdate AND created_at >= $3))`;
+  const params: unknown[] = [norm, radarNumber ?? null, boundAt ?? null];
 
   if (date) {
-    sql += ` AND (sdate::date = $3::date OR edate::date = $3::date OR created_at::date = $3::date)`;
+    sql += ` AND (edate AT TIME ZONE 'Asia/Shanghai')::date = $4::date`;
     params.push(date);
   }
-  sql += ` ORDER BY created_at DESC LIMIT 1`;
+  sql += ` ORDER BY edate DESC NULLS LAST, sdate DESC NULLS LAST, created_at DESC LIMIT 1`;
 
   const { rows } = await query<{
     sleep_id: string;
@@ -353,7 +380,7 @@ export async function getSleepReport(mac: string, date?: string, radarNumber?: n
   };
 }
 
-export async function listSleepReports(mac: string, days = 7, radarNumber?: number) {
+export async function listSleepReports(mac: string, days = 7, radarNumber?: number, boundAt?: Date) {
   const norm = normalizeRadarMac(mac);
   const clampedDays = Math.min(Math.max(Math.floor(days), 1), 90);
 
@@ -379,9 +406,10 @@ export async function listSleepReports(mac: string, days = 7, radarNumber?: numb
      FROM radar_sleep_reports
      WHERE mac = $1
        AND ($3::int IS NULL OR radar_number = $3)
+       AND ($4::timestamptz IS NULL OR (sdate >= $4 AND edate >= sdate AND created_at >= $4))
        AND COALESCE(sdate, created_at) >= NOW() - ($2::text || ' days')::interval
      ORDER BY COALESCE(sdate, created_at) ASC`,
-    [norm, String(clampedDays), radarNumber ?? null],
+    [norm, String(clampedDays), radarNumber ?? null, boundAt ?? null],
   );
 
   return rows.map((row) => ({
@@ -400,6 +428,21 @@ export async function listSleepReports(mac: string, days = 7, radarNumber?: numb
     heartlist: row.heartlist_json ?? undefined,
     resplist: row.resplist_json ?? undefined,
     datelist: row.datelist_json ?? undefined,
+  }));
+}
+
+export async function listOwnedRadarDevices(userId: string) {
+  const { rows } = await query<{ mac: string; radar_number: number; online: number | null; time_stamp: Date | null }>(
+    `SELECT b.mac, b.radar_number, r.online, r.time_stamp FROM radar_device_bindings b
+     LEFT JOIN radar_realtime_latest r ON r.mac = b.mac AND r.radar_number = b.radar_number
+       AND r.updated_at >= b.bound_at AND r.time_stamp >= b.bound_at
+     WHERE b.user_id = $1 ORDER BY b.mac, b.radar_number`,
+    [userId],
+  );
+  return rows.map((r) => ({
+    mac: r.mac, radarNumber: r.radar_number, alias: `生物雷达 ${r.mac.slice(-4)}`,
+    online: (r.online === 1 || r.online === 2) && r.time_stamp != null &&
+      Date.now() - r.time_stamp.getTime() >= 0 && Date.now() - r.time_stamp.getTime() < 180_000,
   }));
 }
 

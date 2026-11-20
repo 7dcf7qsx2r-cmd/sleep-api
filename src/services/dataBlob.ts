@@ -101,76 +101,29 @@ export async function upsertBlob(
   domain: string,
   expectedVersion: number,
   data: unknown,
-): Promise<{ ok: true; row: DataBlobRow } | { ok: false; conflict: DataBlobRow }> {
-  const existing = await getBlob(owner, domain);
-
-  if (!existing) {
-    const inserted = await query<{
-      domain: string;
-      data: unknown;
-      version: number;
-      updated_at: Date;
-    }>(
-      `INSERT INTO data_blobs (owner_type, owner_id, domain, data, version)
-       VALUES ($1, $2, $3, $4::jsonb, 1)
-       RETURNING domain, data, version, updated_at`,
-      [owner.ownerType, owner.ownerId, domain, JSON.stringify(data)],
-    );
-    const r = inserted.rows[0]!;
-    await logChange(owner, domain, 1);
-    return {
-      ok: true,
-      row: {
-        domain: r.domain,
-        data: r.data,
-        version: r.version,
-        updatedAt: r.updated_at.toISOString(),
-      },
-    };
-  }
-
-  if (existing.version !== expectedVersion) {
-    return { ok: false, conflict: existing };
-  }
-
-  const updated = await query<{
-    domain: string;
-    data: unknown;
-    version: number;
-    updated_at: Date;
-  }>(
-    `UPDATE data_blobs
-     SET data = $5::jsonb, version = version + 1, updated_at = NOW()
-     WHERE owner_type = $1 AND owner_id = $2 AND domain = $3 AND version = $4
-     RETURNING domain, data, version, updated_at`,
-    [owner.ownerType, owner.ownerId, domain, expectedVersion, JSON.stringify(data)],
+): Promise<{ ok: true; row: DataBlobRow } | { ok: false; conflict: DataBlobRow | null }> {
+  const args = [owner.ownerType, owner.ownerId, domain, expectedVersion, JSON.stringify(data)];
+  const change = expectedVersion === 0
+    ? `INSERT INTO data_blobs (owner_type, owner_id, domain, data, version)
+       SELECT $1, $2::uuid, $3, $5::jsonb, 1 WHERE $4::int = 0
+       ON CONFLICT (owner_type, owner_id, domain) DO NOTHING`
+    : `UPDATE data_blobs
+       SET data = $5::jsonb, version = version + 1, updated_at = NOW()
+       WHERE owner_type = $1 AND owner_id = $2 AND domain = $3 AND version = $4`;
+  const { rows } = await query<{ domain: string; data: unknown; version: number; updated_at: Date }>(
+    `WITH changed AS (
+       ${change}
+       RETURNING domain, data, version, updated_at
+     ), logged AS (
+       INSERT INTO sync_changelog (owner_type, owner_id, domain, version)
+       SELECT $1, $2, domain, version FROM changed
+     )
+     SELECT domain, data, version, updated_at FROM changed`,
+    args,
   );
-
-  if (!updated.rows[0]) {
-    const current = await getBlob(owner, domain);
-    if (!current) throw new Error('blob disappeared during update');
-    return { ok: false, conflict: current };
-  }
-
-  const r = updated.rows[0];
-  await logChange(owner, domain, r.version);
-  return {
-    ok: true,
-    row: {
-      domain: r.domain,
-      data: r.data,
-      version: r.version,
-      updatedAt: r.updated_at.toISOString(),
-    },
-  };
-}
-
-async function logChange(owner: OwnerRef, domain: string, version: number) {
-  await query(
-    `INSERT INTO sync_changelog (owner_type, owner_id, domain, version)
-     VALUES ($1, $2, $3, $4)`,
-    [owner.ownerType, owner.ownerId, domain, version],
-  );
+  const row = rows[0];
+  if (!row) return { ok: false, conflict: await getBlob(owner, domain) };
+  return { ok: true, row: { domain: row.domain, data: row.data, version: row.version, updatedAt: row.updated_at.toISOString() } };
 }
 
 /** 仅填补目标账号空缺的同步域，不覆盖已有内容 */

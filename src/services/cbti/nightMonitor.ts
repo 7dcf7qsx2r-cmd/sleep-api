@@ -2,10 +2,12 @@
  * 计划夜间监测：选设备 → 30 秒 epoch → 离床估计器 → 夜间事件、提醒推送、早晨预填。
  * 设计见 sleep-app-rn/docs/cbti-night-leave-bed-design.md 第 3–7 节。
  */
-import { query } from '../../db/client.js';
+import { query, withTransaction, type SqlQuery } from '../../db/client.js';
 import { addCivilDays, shanghaiHour, sleepDisplayNightDate, sleepNightDate, toDateOnly } from '../../utils/civilDate.js';
 import { enqueuePush } from '../push.js';
-import { listRealtimeSeries, purgeExpiredRadarSeries } from '../radar.js';
+import { findRadarBinding, listRealtimeSeries, normalizeRadarMac, purgeExpiredRadarSeries } from '../radar.js';
+import { IotBindError, normalizeIotSn, requireOwnedIotBinding } from '../iot.js';
+import { RESP_WINDOW_MS } from '../iotSleepEpochMath.js';
 import {
   PLAN_TOTAL_DAYS,
   earliestBedFor,
@@ -15,12 +17,15 @@ import {
 } from './engine.js';
 import {
   EPOCH_MS,
+  NO_PROMPT_BEFORE_WAKE_MS,
+  SILENT_LOWER_BOUND_MIN,
   estimateNight,
   evaluateQualification,
   promptsAutoDisabled,
   soundThresholdFromFeedback,
   summarizeNight,
   type EstimatorEpoch,
+  type EstimatorResult,
   type EstimatorTier,
   type NightSummary,
   type PromptFeedback,
@@ -39,11 +44,17 @@ import {
   type PlanRow,
 } from './plans.js';
 
-export const PROMPT_TEXT = '好像醒了一阵了，起来坐一会儿吧，困了再回来。';
-const SOURCE_FRESH_MS = 3.5 * 60_000;
+const PROMPT_TEXT = '打开小眠查看夜间提示';
+const SOURCE_FRESH_MS = 2 * EPOCH_MS;
+const PROMPT_TTL_MS = 60_000;
 const DEVICE_CHECK_LEAD_MS = 60 * 60_000;
-const PRIORITY: Record<CbtiDevice['kind'], number> = { cis_ib: 0, cis_iswb: 0, radar: 1, cis_ip: 2, wearable: 9 };
+const PRIORITY: Record<CbtiDevice['kind'], number> = { cis_ib: 0, cis_iswb: 0, radar: 1, cis_ip: 2, wearable: 9, unknown: 99 };
 const IOT_KINDS = new Set(['cis_ib', 'cis_iswb', 'cis_ip']);
+const QUALIFICATION_VERSION = 2;
+
+function hasSoundQualification(profile: NightProfile): boolean {
+  return profile.qualificationVersion === QUALIFICATION_VERSION && profile.qualified === true;
+}
 
 /* ================================================================
    时间
@@ -85,19 +96,21 @@ function tierOf(device: CbtiDevice): EstimatorTier {
   return device.kind === 'cis_ip' ? 'pillow' : 'bed';
 }
 
-async function ownsIotDevice(userId: string, sn: string): Promise<boolean> {
-  const { rows } = await query<{ user_id: string }>(`SELECT user_id FROM iot_device_bindings WHERE sn = $1`, [sn]);
-  return rows.some((r) => r.user_id === userId);
-}
-
-export async function loadDeviceEpochs(userId: string, device: CbtiDevice, fromMs: number, toMs: number): Promise<EstimatorEpoch[]> {
+export async function loadDeviceEpochs(userId: string, device: CbtiDevice, fromMs: number, toMs: number, q: SqlQuery = query): Promise<EstimatorEpoch[]> {
   if (IOT_KINDS.has(device.kind)) {
-    if (!(await ownsIotDevice(userId, device.id))) return [];
-    const { rows } = await query<{ epoch_start: Date | string; sample_count: number; in_bed_ratio: number; motion: number; hr_mean: number | null; hr_std: number | null; br_std: number | null; quality: string }>(
+    const id = normalizeIotSn(device.id);
+    let boundAt: Date;
+    try {
+      ({ boundAt } = await requireOwnedIotBinding(userId, id, q));
+    } catch (err) {
+      if (err instanceof IotBindError && err.code === 'not_found') return [];
+      throw err;
+    }
+    const { rows } = await q<{ epoch_start: Date | string; sample_count: number; in_bed_ratio: number; motion: number; hr_mean: number | null; hr_std: number | null; br_std: number | null; quality: string }>(
       `SELECT epoch_start, sample_count, in_bed_ratio, motion, hr_mean, hr_std, br_std, quality
-       FROM iot_sleep_epochs WHERE sn = $1 AND epoch_start >= $2 AND epoch_start < $3
+       FROM iot_sleep_epochs WHERE sn = $1 AND epoch_start >= $2 AND epoch_start < $3 AND product_key = $4
        ORDER BY epoch_start ASC LIMIT 3000`,
-      [device.id, new Date(fromMs), new Date(toMs)],
+      [id, new Date(Math.max(fromMs, boundAt.getTime() + RESP_WINDOW_MS - EPOCH_MS)), new Date(toMs), device.kind],
     );
     return rows.map((r) => {
       const usable = Number(r.sample_count) > 0 && r.quality !== 'low';
@@ -113,7 +126,9 @@ export async function loadDeviceEpochs(userId: string, device: CbtiDevice, fromM
     });
   }
   if (device.kind === 'radar') {
-    const series = await listRealtimeSeries(device.id, fromMs, toMs, device.radarNumber);
+    const binding = await findRadarBinding(userId, device.id, device.radarNumber, q);
+    if (!binding) return [];
+    const series = await listRealtimeSeries(binding.mac, Math.max(fromMs, new Date(binding.bound_at).getTime()), toMs, binding.radar_number, q);
     return series.map((s) => ({
       startMs: s.startMs,
       inBed: s.inBed,
@@ -128,30 +143,37 @@ export async function loadDeviceEpochs(userId: string, device: CbtiDevice, fromM
 
 interface SourcePick {
   device: CbtiDevice;
-  tier: EstimatorTier;
   epochs: EstimatorEpoch[];
   fresh: boolean;
-}
-
-/** 第 4.2 节：按优先级选在床主来源，主来源 3 分钟没数据就换下一台。 */
-export async function pickSource(userId: string, devices: CbtiDevice[], fromMs: number, nowMs: number): Promise<SourcePick | null> {
-  const candidates = devices.filter((d) => d.kind !== 'wearable').sort((a, b) => PRIORITY[a.kind] - PRIORITY[b.kind]);
-  let fallback: SourcePick | null = null;
-  for (const device of candidates) {
-    const epochs = await loadDeviceEpochs(userId, device, fromMs, nowMs);
-    if (!epochs.length) continue;
-    const last = epochs[epochs.length - 1]!;
-    const pick = { device, tier: tierOf(device), epochs, fresh: nowMs - (last.startMs + EPOCH_MS) <= SOURCE_FRESH_MS };
-    if (pick.fresh) return pick;
-    if (!fallback || epochs.length > fallback.epochs.length) fallback = pick;
-  }
-  return fallback;
 }
 
 function singleZoneSharedBed(device: CbtiDevice): boolean {
   // 现有 epoch 聚合不分左右侧；只有双雷达（指定 radarNumber）能分人
   if (!device.sharedBed) return false;
-  return !(device.kind === 'radar' && device.radarNumber != null);
+  return !(device.kind === 'radar' && (device.radarNumber === 1 || device.radarNumber === 2));
+}
+
+function canObservePresence(device: CbtiDevice): boolean {
+  return device.kind !== 'wearable' && device.kind !== 'cis_ip' && !singleZoneSharedBed(device);
+}
+
+function sourceKey(device: CbtiDevice): string {
+  const id = device.kind === 'radar' ? normalizeRadarMac(device.id) : normalizeIotSn(device.id);
+  return `${device.kind}:${id}:${device.radarNumber ?? 1}:${device.side ?? 'unspecified'}`;
+}
+
+function primaryObservationDevice(devices: CbtiDevice[]): CbtiDevice | undefined {
+  return devices.filter(canObservePresence).sort((a, b) => PRIORITY[a.kind] - PRIORITY[b.kind])[0];
+}
+
+/** 暂无跨来源连续状态时，断流后暂停观察，同一轮计算不会换成另一台设备的历史证据。 */
+async function pickSource(userId: string, devices: CbtiDevice[], fromMs: number, nowMs: number, q: SqlQuery): Promise<SourcePick | null> {
+  const device = primaryObservationDevice(devices);
+  if (!device) return null;
+  const epochs = (await loadDeviceEpochs(userId, device, fromMs, nowMs, q))
+    .filter((epoch) => epoch.startMs + EPOCH_MS <= nowMs);
+  const last = epochs.at(-1);
+  return { device, epochs, fresh: last != null && last.inBed != null && nowMs - (last.startMs + EPOCH_MS) <= SOURCE_FRESH_MS };
 }
 
 /* ================================================================
@@ -166,21 +188,21 @@ interface EventRow {
   payload_json: Record<string, unknown>;
 }
 
-async function loadNightEvents(planId: string, nightDate: string): Promise<EventRow[]> {
-  const { rows } = await query<EventRow>(
+async function loadNightEvents(plan: PlanRow, nightDate: string, q: SqlQuery = query): Promise<EventRow[]> {
+  const { rows } = await q<EventRow>(
     `SELECT event_id, kind, occurred_at, source, payload_json FROM cbti_night_events
-     WHERE plan_id = $1 AND night_date = $2 ORDER BY occurred_at ASC`,
-    [planId, nightDate],
+     WHERE plan_id = $1 AND cycle_id = $2 AND night_date = $3 ORDER BY occurred_at ASC, created_at ASC`,
+    [plan.id, plan.cycle_id, nightDate],
   );
   return rows;
 }
 
-async function insertEvent(row: PlanRow, e: { eventId: string; nightDate: string; kind: string; atMs: number; source: string; deviceSn?: string | null; confidence?: number | null; payload?: Record<string, unknown> }): Promise<boolean> {
-  const res = await query(
-    `INSERT INTO cbti_night_events (user_id, plan_id, event_id, night_date, kind, occurred_at, source, device_sn, confidence, payload_json)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+async function insertEvent(row: PlanRow, e: { eventId: string; nightDate: string; kind: string; atMs: number; source: string; deviceSn?: string | null; confidence?: number | null; payload?: Record<string, unknown> }, q: SqlQuery): Promise<boolean> {
+  const res = await q(
+    `INSERT INTO cbti_night_events (user_id, plan_id, cycle_id, event_id, night_date, kind, occurred_at, source, device_sn, confidence, payload_json)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
      ON CONFLICT (user_id, event_id) DO NOTHING`,
-    [row.user_id, row.id, e.eventId, e.nightDate, e.kind, new Date(e.atMs), e.source, e.deviceSn ?? null, e.confidence ?? null, JSON.stringify(e.payload ?? {})],
+    [row.user_id, row.id, row.cycle_id, e.eventId, e.nightDate, e.kind, new Date(e.atMs), e.source, e.deviceSn ?? null, e.confidence ?? null, JSON.stringify(e.payload ?? {})],
   );
   return (res.rowCount ?? 0) > 0;
 }
@@ -200,7 +222,7 @@ export interface NightStatus {
   source: { deviceId: string; kind: CbtiDevice['kind']; tier: EstimatorTier; fresh: boolean } | null;
   state: 'in_bed' | 'out_of_bed' | 'unknown';
   userOutByButton: boolean;
-  prompt: { eventId: string; level: 'silent' | 'sound'; atMs: number } | null;
+  prompt: { eventId: string; level: 'silent' | 'sound'; atMs: number; expiresAt: number } | null;
   promptsEnabled: boolean;
   shadow: boolean;
   blockedBy: string | null;
@@ -211,8 +233,18 @@ function promptsActive(row: PlanRow, flags: { leaveBedPromptsOff: boolean }): bo
   return !flags.leaveBedPromptsOff && !p.promptsOff && !p.autoDisabled;
 }
 
-export async function evaluatePlanNight(row: PlanRow, now = new Date()): Promise<NightStatus> {
-  const flags = await getFlags();
+type NightAssessment = {
+  status: NightStatus;
+  observation?: { pick: SourcePick; result: EstimatorResult; level: 'silent' | 'sound' | null };
+};
+
+async function assessPlanNight(
+  row: PlanRow,
+  now: Date,
+  flags: Awaited<ReturnType<typeof getFlags>>,
+  q: SqlQuery = query,
+  dispatchEventId?: string,
+): Promise<NightAssessment> {
   const nightDate = sleepNightDate(now);
   const win = nightWindowInstants(row, nightDate);
   const nowMs = now.getTime();
@@ -227,70 +259,115 @@ export async function evaluatePlanNight(row: PlanRow, now = new Date()): Promise
     state: 'unknown',
     userOutByButton: false,
     prompt: null,
-    promptsEnabled: promptsActive(row, flags) && !shadow && (profile.qualified ?? false),
+    promptsEnabled: false,
     shadow,
     blockedBy: null,
   };
   const live = row.status === 'baseline' || row.status === 'active';
-  if (!live || row.mode_disabled || flags.modeKillSwitch) return { ...base, blockedBy: 'plan_mode_off' };
+  if (!live || row.mode_disabled || flags.modeKillSwitch) return { status: { ...base, blockedBy: 'plan_mode_off' } };
 
-  const events = await loadNightEvents(row.id, nightDate);
+  const events = (await loadNightEvents(row, nightDate, q)).filter((e) => atMs(e) <= nowMs);
   const buttons = events.filter((e) => e.source === 'button' && (e.kind === 'leave_bed' || e.kind === 'return_bed'));
   const userOutByButton = buttons.length > 0 && buttons[buttons.length - 1]!.kind === 'leave_bed';
-  const promptEvents = events.filter((e) => e.kind === 'prompt_silent' || e.kind === 'prompt_sound');
-  const latestPrompt = [...promptEvents].reverse().find((e) => !e.payload_json?.shadow);
+  const promptEvents = events.filter((e) => (e.kind === 'prompt_silent' || e.kind === 'prompt_sound')
+    && e.event_id !== dispatchEventId && (shadow || !e.payload_json?.shadow));
+  const latestPrompt = promptEvents.at(-1);
   const status: NightStatus = {
     ...base,
     userOutByButton,
-    prompt: latestPrompt
-      ? { eventId: latestPrompt.event_id, level: latestPrompt.kind === 'prompt_sound' ? 'sound' : 'silent', atMs: atMs(latestPrompt) }
-      : null,
+    state: userOutByButton ? 'out_of_bed' : 'unknown',
   };
-  if (!inWindow) return { ...status, blockedBy: 'outside_window' };
+  if (!inWindow) return { status: { ...status, blockedBy: 'outside_window' } };
 
   const devices = (row.devices_json ?? []) as CbtiDevice[];
-  const pick = await pickSource(row.user_id, devices, win.startMs - 60 * 60_000, nowMs);
-  if (!pick) return { ...status, blockedBy: 'no_device_data' };
+  const pick = await pickSource(row.user_id, devices, win.startMs - 60 * 60_000, nowMs, q);
+  if (!pick) return { status: { ...status, blockedBy: 'no_realtime_source' } };
+  status.source = { deviceId: pick.device.id, kind: pick.device.kind, tier: 'bed', fresh: pick.fresh };
+  if (!pick.fresh) return { status: { ...status, blockedBy: 'data_gap' } };
 
-  const last = pick.epochs[pick.epochs.length - 1]!;
-  const lagMs = nowMs - (last.startMs + EPOCH_MS);
-  const evalNowMs = lagMs <= 150_000 ? last.startMs + EPOCH_MS : nowMs;
+  const last = pick.epochs.at(-1)!;
+  const nearWake = win.endMs - nowMs <= NO_PROMPT_BEFORE_WAKE_MS;
+  const qualified = hasSoundQualification(profile);
+  const canPrompt = promptsActive(row, flags) && last.inBed === true && !nearWake;
   const result = estimateNight(pick.epochs, {
-    tier: pick.tier,
-    nowMs: evalNowMs,
+    tier: 'bed',
+    nowMs: last.startMs + EPOCH_MS,
     wakeAnchorMs: win.endMs,
     sleepHrBaseline: profile.sleepHrBaseline ?? null,
     preLightsMin: 0,
     flipLatencyMs: pick.device.flipLatencyMs ?? 0,
-    qualified: profile.qualified ?? false,
+    qualified: qualified || shadow,
     shadow,
     soundAllowed: profile.soundAllowed ?? true,
     soundThresholdMin: profile.soundThresholdMin ?? 20,
-    singleZoneSharedBed: singleZoneSharedBed(pick.device),
-    promptsOff: !promptsActive(row, flags),
+    singleZoneSharedBed: false,
+    promptsOff: !canPrompt || (!qualified && !shadow),
     appForegroundAtMs: events.filter((e) => e.kind === 'app_foreground').map(atMs),
     priorPrompts: promptEvents.map((e) => ({ level: e.kind === 'prompt_sound' ? 'sound' as const : 'silent' as const, atMs: atMs(e) })),
     userOutByButton,
   });
 
+  const recentReturn = result.transitions.filter((t) => t.kind === 'return_bed').at(-1);
+  // 断流后的新起点不能当作已经离床并回床，尤其不能为同一段再次派送。
+  const alreadyPrompted = latestPrompt != null && (!recentReturn || atMs(latestPrompt) >= recentReturn.atMs);
+  const level = canPrompt && !alreadyPrompted && result.lowerBoundAwakeMin >= SILENT_LOWER_BOUND_MIN
+    ? result.prompt ?? result.shadowPrompt
+    : null;
+  status.state = userOutByButton ? 'out_of_bed' : result.state;
+  status.promptsEnabled = qualified && !shadow && promptsActive(row, flags);
+  status.blockedBy = nearWake ? 'near_wake' : alreadyPrompted ? 'already_prompted_this_stretch' : result.blockedBy;
+  if (latestPrompt && !shadow && qualified && canPrompt && !userOutByButton && result.state === 'in_bed'
+      && (recentReturn == null || atMs(latestPrompt) >= recentReturn.atMs)
+      && (latestPrompt.kind !== 'prompt_sound' || profile.soundAllowed !== false)
+      && latestPrompt.payload_json.cycleId === row.cycle_id
+      && latestPrompt.payload_json.sourceKey === sourceKey(pick.device)) {
+    const expiresAt = atMs(latestPrompt) + PROMPT_TTL_MS;
+    if (expiresAt > nowMs) status.prompt = {
+      eventId: latestPrompt.event_id,
+      level: latestPrompt.kind === 'prompt_sound' ? 'sound' : 'silent',
+      atMs: atMs(latestPrompt),
+      expiresAt,
+    };
+  }
+  return { status, observation: { pick, result, level } };
+}
+
+export async function evaluatePlanNight(row: PlanRow, now = new Date()): Promise<NightStatus> {
+  const flags = await getFlags();
+  return withTransaction(async (q) => {
+    const { rows: [locked] } = await q<PlanRow>(`SELECT * FROM cbti_plans WHERE id = $1 AND user_id = $2 FOR UPDATE`, [row.id, row.user_id]);
+    // 锁内读取计划和提示配额，跨 API 实例串行处理同一计划。
+    const { status, observation } = await assessPlanNight(locked ?? { ...row, mode_disabled: true }, now, flags, q);
+    if (!locked || !observation) return status;
+    await persistNightObservation(locked, status, observation, now, q);
+    return status;
+  });
+}
+
+async function persistNightObservation(row: PlanRow, status: NightStatus, observation: NonNullable<NightAssessment['observation']>, now: Date, q: SqlQuery) {
+  const { pick, result, level } = observation;
+  const { nightDate } = status;
+  const key = sourceKey(pick.device);
+  const nowMs = now.getTime();
+  const observationStart = nightWindowInstants(row, nightDate).startMs - 60 * 60_000;
+
   for (const t of result.transitions) {
-    if (t.atMs < win.startMs - 60 * 60_000) continue;
+    if (t.atMs < observationStart) continue;
     await insertEvent(row, {
-      eventId: `dev:${pick.device.id}:${t.kind}:${t.atMs}`,
+      eventId: `dev:${row.id}:${row.cycle_id}:${key}:${t.kind}:${t.atMs}`,
       nightDate,
       kind: t.kind,
       atMs: t.atMs,
       source: 'device',
       deviceSn: pick.device.id,
-      confidence: pick.tier === 'pillow' ? 0.6 : 0.9,
-      payload: { tier: pick.tier },
-    });
+      confidence: 0.9,
+      payload: { tier: 'bed', sourceKey: key },
+    }, q);
   }
 
-  const level = result.prompt ?? result.shadowPrompt;
-  let prompt = status.prompt;
   if (level && result.inBedSinceMs != null) {
-    const eventId = `prompt:${row.id}:${nightDate}:${result.inBedSinceMs}`;
+    const eventId = `${status.shadow ? 'shadow_prompt' : 'prompt'}:${row.id}:${row.cycle_id}:${nightDate}:${result.inBedSinceMs}`;
+    const expiresAt = nowMs + PROMPT_TTL_MS;
     const inserted = await insertEvent(row, {
       eventId,
       nightDate,
@@ -299,39 +376,50 @@ export async function evaluatePlanNight(row: PlanRow, now = new Date()): Promise
       source: 'server',
       deviceSn: pick.device.id,
       payload: {
-        shadow: result.prompt == null,
+        shadow: status.shadow,
+        sourceKey: key,
+        cycleId: row.cycle_id,
+        expiresAt,
         lowerBoundAwakeMin: result.lowerBoundAwakeMin,
         expectedAwakeMin: result.expectedAwakeMin,
         cues: result.cues,
       },
-    });
-    if (inserted && result.prompt) {
+    }, q);
+    if (inserted && !status.shadow) {
       await enqueuePush({
         userId: row.user_id,
         title: '小眠',
         body: PROMPT_TEXT,
         category: level === 'sound' ? 'leave_bed_sound' : 'leave_bed_silent',
         eventId,
-        expiresAt: new Date(nowMs + 60_000),
-        data: { type: 'cbti_leave_bed_prompt', nightDate, level },
-      });
-      prompt = { eventId, level, atMs: nowMs };
+        expiresAt: new Date(expiresAt),
+        data: { type: 'cbti_leave_bed_prompt', planId: row.id, cycleId: row.cycle_id, nightDate, level, expiresAt },
+      }, q);
+      status.prompt = { eventId, level, atMs: nowMs, expiresAt };
     }
   }
-
-  return {
-    ...status,
-    source: { deviceId: pick.device.id, kind: pick.device.kind, tier: pick.tier, fresh: pick.fresh },
-    state: userOutByButton ? 'out_of_bed' : result.state,
-    prompt,
-    blockedBy: result.blockedBy,
-  };
 }
 
 export async function getNightStatus(userId: string, now = new Date()): Promise<NightStatus | null> {
   const row = await loadLivePlan(userId);
   if (!row) return null;
-  return evaluatePlanNight(row, now);
+  return (await assessPlanNight(row, now, await getFlags())).status;
+}
+
+export async function canDispatchNightPrompt(userId: string, eventId: string, data: Record<string, unknown>, now: Date, requestedLevel: 'silent' | 'sound'): Promise<boolean> {
+  const row = await loadLivePlan(userId);
+  if (!row || row.id !== data.planId || row.cycle_id !== data.cycleId || row.status !== 'active' || data.nightDate !== sleepNightDate(now)) return false;
+  const { rows: [event] } = await query<EventRow>(
+    `SELECT event_id, kind, occurred_at, source, payload_json FROM cbti_night_events
+     WHERE user_id = $1 AND plan_id = $2 AND cycle_id = $3 AND night_date = $4 AND event_id = $5 AND source = 'server'`,
+    [userId, row.id, row.cycle_id, data.nightDate, eventId],
+  );
+  if (!event || event.kind !== `prompt_${requestedLevel}` || event.payload_json.shadow
+      || event.payload_json.cycleId !== row.cycle_id || typeof event.payload_json.expiresAt !== 'number'
+      || event.payload_json.expiresAt <= now.getTime() || atMs(event) > now.getTime()) return false;
+  const { observation } = await assessPlanNight(row, now, await getFlags(), query, eventId);
+  if (!observation || sourceKey(observation.pick.device) !== event.payload_json.sourceKey) return false;
+  return observation.level === requestedLevel || (requestedLevel === 'silent' && observation.level === 'sound');
 }
 
 /* ================================================================
@@ -343,34 +431,36 @@ export async function runDeviceCheck(row: PlanRow, now = new Date()): Promise<{ 
   const win = nightWindowInstants(row, nightDate);
   const nowMs = now.getTime();
   if (nowMs < win.startMs - DEVICE_CHECK_LEAD_MS || nowMs >= win.startMs) return { ran: false };
-  const devices = ((row.devices_json ?? []) as CbtiDevice[]).filter((d) => d.kind !== 'wearable');
-  if (!devices.length) return { ran: false };
-  const eventId = `devcheck:${row.id}:${nightDate}`;
+  const device = primaryObservationDevice(row.devices_json ?? []);
+  if (!device) return { ran: false };
+  const eventId = `devcheck:${row.id}:${row.cycle_id}:${nightDate}`;
   const existing = await query(`SELECT 1 FROM cbti_night_events WHERE user_id = $1 AND event_id = $2`, [row.user_id, eventId]);
   if (existing.rows.length) return { ran: false };
 
-  const results: Array<{ deviceId: string; kind: string; online: boolean; complete: boolean }> = [];
-  for (const device of devices) {
-    const epochs = await loadDeviceEpochs(row.user_id, device, nowMs - 30 * 60_000, nowMs);
-    const last = epochs[epochs.length - 1];
-    const online = last != null && nowMs - (last.startMs + EPOCH_MS) <= 5 * 60_000;
-    const complete = epochs.length >= 54 && epochs.filter((e) => e.inBed != null).length / Math.max(1, epochs.length) >= 0.9;
-    results.push({ deviceId: device.id, kind: device.kind, online, complete });
-  }
-  const passed = results.some((r) => r.online && r.complete);
-  await insertEvent(row, { eventId, nightDate, kind: 'device_check', atMs: nowMs, source: 'server', payload: { passed, results } });
-  if (!passed) {
-    const name = devices[0]!.kind === 'radar' ? '生物雷达' : devices[0]!.kind === 'cis_ip' ? '智能枕' : '床垫';
-    await enqueuePush({
-      userId: row.user_id,
-      title: '小眠',
-      body: `${name}今晚没连上，今晚夜里用手机按钮记录起床和回床`,
-      category: 'device_check',
-      eventId: `${eventId}:push`,
-      data: { type: 'cbti_device_check', nightDate, open: 'devices' },
-    });
-  }
-  return { ran: true, passed };
+  const epochs = await loadDeviceEpochs(row.user_id, device, nowMs - 30 * 60_000, nowMs);
+  const last = epochs.at(-1);
+  const online = last?.inBed != null && nowMs - (last.startMs + EPOCH_MS) <= SOURCE_FRESH_MS;
+  const complete = epochs.filter((e) => e.inBed != null).length >= 54;
+  const passed = online && complete;
+  const results = [{ deviceId: device.id, kind: device.kind, online, complete }];
+  return withTransaction(async (q) => {
+    const { rows: [current] } = await q<PlanRow>(`SELECT * FROM cbti_plans WHERE id = $1 FOR UPDATE`, [row.id]);
+    if (!current || current.version !== row.version || current.mode_disabled || !['baseline', 'active'].includes(current.status)) return { ran: false };
+    const inserted = await insertEvent(row, { eventId, nightDate, kind: 'device_check', atMs: nowMs, source: 'server', payload: { passed, results } }, q);
+    if (inserted && !passed) {
+      const name = device.kind === 'radar' ? '生物雷达' : '床垫';
+      await enqueuePush({
+        userId: row.user_id,
+        title: '小眠',
+        body: `${name}今晚没连上，今晚夜里用手机按钮记录起床和回床`,
+        category: 'device_check',
+        eventId: `${eventId}:push`,
+        expiresAt: new Date(win.endMs),
+        data: { type: 'cbti_device_check', planId: row.id, cycleId: row.cycle_id, nightDate, expiresAt: win.endMs, open: 'devices' },
+      }, q);
+    }
+    return inserted ? { ran: true, passed } : { ran: false };
+  });
 }
 
 /* ================================================================
@@ -383,7 +473,7 @@ function planEndDate(row: PlanRow): string {
 
 export async function summarizePlanNight(row: PlanRow, nightDate: string, persist = true, final = false): Promise<{ device: CbtiDevice; tier: EstimatorTier; summary: NightSummary } | null> {
   const { fromMs, toMs } = nightRange(nightDate);
-  const devices = ((row.devices_json ?? []) as CbtiDevice[]).filter((d) => d.kind !== 'wearable').sort((a, b) => PRIORITY[a.kind] - PRIORITY[b.kind]);
+  const devices = (row.devices_json ?? []).filter((d) => d.kind !== 'wearable' && !singleZoneSharedBed(d)).sort((a, b) => PRIORITY[a.kind] - PRIORITY[b.kind]);
   let best: { device: CbtiDevice; tier: EstimatorTier; epochs: EstimatorEpoch[] } | null = null;
   for (const device of devices) {
     const epochs = await loadDeviceEpochs(row.user_id, device, fromMs, toMs);
@@ -401,7 +491,7 @@ export async function summarizePlanNight(row: PlanRow, nightDate: string, persis
       deviceId: best.device.id,
       deviceKind: best.device.kind,
       tier: best.tier,
-      summary: { ...summary, final } as unknown as Record<string, unknown>,
+      summary: { ...summary, final, sourceKey: sourceKey(best.device), cycleId: row.cycle_id, evidenceVersion: QUALIFICATION_VERSION },
       baseline: { sleepHrMedian: summary.sleepHrMedian },
       planEndDate: planEndDate(row),
     });
@@ -427,14 +517,14 @@ export interface NightPrefill {
 export async function getNightPrefill(userId: string, nightDate: string): Promise<NightPrefill | null> {
   const row = await loadLivePlan(userId);
   if (!row) return null;
-  const events = await loadNightEvents(row.id, nightDate);
+  const events = await loadNightEvents(row, nightDate);
   const feedbackFor = new Set(events.filter((e) => e.kind === 'prompt_feedback').map((e) => String(e.payload_json?.promptEventId ?? '')));
   const soundPromptsToReview = events
     .filter((e) => e.kind === 'prompt_sound' && !e.payload_json?.shadow && !feedbackFor.has(e.event_id))
     .map((e) => ({ eventId: e.event_id, atHm: shanghaiHm(atMs(e)) }));
   const buttonLeaves = events.filter((e) => e.source === 'button' && e.kind === 'leave_bed').length;
 
-  const result = await summarizePlanNight(row, nightDate, true, Date.now() >= nightRange(nightDate).toMs);
+  const result = await summarizePlanNight(row, nightDate, false);
   if (!result) {
     return {
       nightDate, available: false, tier: null, deviceKind: null, lowConfidence: true,
@@ -475,18 +565,29 @@ export async function refreshNightProfile(row: PlanRow, today = sleepDisplayNigh
   const start = toDateOnly(row.start_date)!;
   const baselineEndDay = row.active_since_day ?? planDayOf(row, today);
   const baselineEnd = addCivilDays(start, Math.max(0, baselineEndDay - 1));
-  const summaries = await listNightSummaries(row.user_id, start);
-  const baselineSummaries = summaries.filter((s) => s.nightDate <= baselineEnd);
+  const observationDevice = primaryObservationDevice(row.devices_json ?? []);
+  const summaries = observationDevice ? await listNightSummaries(row.user_id, start) : [];
+  const baselineByDate = new Map<string, (typeof summaries)[number]>();
+  for (const summary of summaries) {
+    if (summary.nightDate > baselineEnd || summary.summary.evidenceVersion !== QUALIFICATION_VERSION || summary.summary.final !== true) continue;
+    if (!observationDevice || observationDevice.id !== summary.deviceId || observationDevice.kind !== summary.deviceKind) continue;
+    const legacySummary = summary.summary.cycleId == null && summary.summary.sourceKey == null;
+    if (legacySummary && (row.cycle_id !== 1 || observationDevice.sharedBed)) continue;
+    if (!legacySummary && (summary.summary.cycleId !== row.cycle_id || summary.summary.sourceKey !== sourceKey(observationDevice))) continue;
+    const prior = baselineByDate.get(summary.nightDate);
+    if (!prior || Number(prior.summary.coverage) < Number(summary.summary.coverage)) baselineByDate.set(summary.nightDate, summary);
+  }
+  const baselineSummaries = [...baselineByDate.values()];
   const hrValues = baselineSummaries
     .map((s) => (s.summary as { sleepHrMedian?: number | null }).sleepHrMedian)
     .filter((v): v is number => typeof v === 'number');
   const profile: NightProfile = { ...(row.night_profile_json ?? {}) };
   profile.sleepHrBaseline = hrValues.length >= 3 ? median(hrValues) : null;
 
-  if (row.status === 'active' && profile.qualified == null) {
+  if (row.status === 'active') {
     const { rows: diaries } = await query<{ night_date: Date | string; sol_min: number | null; waso_min: number | null; leave_count: number | null }>(
-      `SELECT night_date, sol_min, waso_min, leave_count FROM cbti_diary_entries WHERE plan_id = $1 AND night_date <= $2`,
-      [row.id, baselineEnd],
+      `SELECT night_date, sol_min, waso_min, leave_count FROM cbti_diary_entries WHERE plan_id = $1 AND cycle_id = $2 AND night_date BETWEEN $3 AND $4`,
+      [row.id, row.cycle_id, start, baselineEnd],
     );
     const diaryBy = new Map(diaries.map((d) => [toDateOnly(d.night_date)!, d]));
     const nights: QualificationNight[] = baselineSummaries
@@ -506,13 +607,14 @@ export async function refreshNightProfile(row: PlanRow, today = sleepDisplayNigh
       });
     const q = evaluateQualification(nights);
     profile.qualified = q.qualified && profile.sleepHrBaseline != null;
+    profile.qualificationVersion = QUALIFICATION_VERSION;
     profile.qualificationReason = q.qualified && profile.sleepHrBaseline == null ? 'hr_baseline' : q.reason;
     profile.evaluatedOn = today;
   }
 
   const { rows: feedback } = await query<{ occurred_at: Date | string; payload_json: { feedback?: PromptFeedback } }>(
-    `SELECT occurred_at, payload_json FROM cbti_night_events WHERE plan_id = $1 AND kind = 'prompt_feedback' ORDER BY occurred_at ASC`,
-    [row.id],
+    `SELECT occurred_at, payload_json FROM cbti_night_events WHERE plan_id = $1 AND cycle_id = $2 AND kind = 'prompt_feedback' ORDER BY occurred_at ASC`,
+    [row.id, row.cycle_id],
   );
   const history = feedback.map((f) => f.payload_json?.feedback).filter((f): f is PromptFeedback => f === 'accurate' || f === 'was_asleep' || f === 'not_noticed');
   profile.soundThresholdMin = soundThresholdFromFeedback(history);
@@ -528,8 +630,12 @@ export async function refreshNightProfile(row: PlanRow, today = sleepDisplayNigh
   }
   profile.autoDisabled = profile.autoDisabled || promptsAutoDisabled([...weekly.entries()].sort((a, b) => a[0] - b[0]).map(([, w]) => w));
 
-  await updatePlan(query, row.id, { night_profile_json: JSON.stringify(profile) });
-  return profile;
+  return withTransaction(async (q) => {
+    const { rows: [current] } = await q<PlanRow>(`SELECT * FROM cbti_plans WHERE id = $1 FOR UPDATE`, [row.id]);
+    if (!current || current.version !== row.version) return current?.night_profile_json ?? {};
+    await updatePlan(q, row.id, { night_profile_json: JSON.stringify(profile) });
+    return profile;
+  });
 }
 
 /* ================================================================

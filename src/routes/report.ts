@@ -9,6 +9,7 @@ import {
   loadSleepNights,
   getLastNight,
   hasMorningCheckInToday,
+  SleepNightsConflictError,
 } from '../services/sleepNights.js';
 import { completeTask } from '../services/energyLedger.js';
 
@@ -24,7 +25,7 @@ function requireUserId(c: { get: (key: 'auth') => { sub: string; type: string } 
 
 reportRoutes.get('/weekly', async (c) => {
   const owner = ownerFromAuth(c.get('auth'));
-  const { nights } = await loadSleepNights(owner);
+  const { nights, version } = await loadSleepNights(owner);
   const timeline = buildRollingWeekTimeline(nights);
   const dataNightCount = timeline.filter((d) => d.hasData).length;
   const chapter = dataNightCount;
@@ -45,6 +46,7 @@ reportRoutes.get('/weekly', async (c) => {
       : '本周连载已满，小眠正在整理周肖像';
 
   return c.json({
+    archiveVersion: version,
     mode,
     timeline,
     dataNightCount: chapter,
@@ -71,7 +73,12 @@ reportRoutes.post(
 
     const owner = ownerFromAuth(c.get('auth'));
     const body = c.req.valid('json');
-    const { night, version } = await applyMorningCheckIn(owner, body);
+    const result = await applyMorningCheckIn(owner, body).catch((err) => {
+      if (err instanceof SleepNightsConflictError) return null;
+      throw err;
+    });
+    if (!result) return c.json({ error: 'version_conflict', message: '睡眠档案刚刚更新，请重新提交' }, 409);
+    const { night, version } = result;
 
     let taskResult = null;
     try {

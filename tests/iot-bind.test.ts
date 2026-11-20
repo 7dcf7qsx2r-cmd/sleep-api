@@ -19,6 +19,12 @@ let iot: typeof import('../src/services/iot.js');
 const USER_A = '00000000-0000-4000-8000-0000000000a1';
 const USER_B = '00000000-0000-4000-8000-0000000000b2';
 
+async function bindBeforeFixtureMessages(sn: string, model: string) {
+  const binding = await iot.bindIotDevice({ userId: USER_A, sn, model });
+  await query(`UPDATE iot_device_bindings SET bound_at = NOW() - INTERVAL '1 day' WHERE sn = $1`, [sn]);
+  return binding;
+}
+
 before(async () => {
   ({ closeDb, query } = await import('../src/db/client.js'));
   iot = await import('../src/services/iot.js');
@@ -87,8 +93,36 @@ describe('iot bind', { concurrency: false }, () => {
     assert.equal(other.length, 0);
   });
 
+  test('transfer hides the previous owner data in messages, latest, epochs and sleep summary', async () => {
+    const sn = 'TRANSFER0001';
+    await bindBeforeFixtureMessages(sn, 'CIS-IP');
+    const at = new Date(Date.now() - 10 * 60_000);
+    const { sleepNightDate } = await import('../src/utils/civilDate.js');
+    const nightDate = sleepNightDate(at);
+    const topic = `/sys/cis_ip/${sn}/thing/property/post`;
+    const { getOwnedSleepEpochs, getOwnedSleepSummary } = await import('../src/services/iotSleepEpochs.js');
+    await query(`INSERT INTO iot_messages (product_key, sn, topic, raw_json, received_at)
+       VALUES ('cis_ip', $1, $2, '{"params":{"deviceStatus":{"heart":61}}}', $3)`, [sn, topic, at]);
+    await query(`INSERT INTO iot_sleep_epochs (sn, epoch_start, product_key, night_date, sample_count, in_bed_ratio, hr_mean)
+       VALUES ($1, $2, 'cis_ip', $3, 20, 1, 61)`, [sn, at, nightDate]);
+    assert.equal((await iot.listOwnedIotMessages(USER_A, sn)).length, 1);
+    assert.equal((await getOwnedSleepEpochs(USER_A, sn, nightDate)).length, 1);
+    const beforeAlias = (await iot.listBoundIotDevices(USER_A)).find((d) => d.sn === sn)!.boundAt;
+    assert.equal((await iot.bindIotDevice({ userId: USER_A, sn, alias: '测试设备' })).boundAt, beforeAlias);
+    await iot.unbindIotDevice(USER_A, sn);
+    await iot.bindIotDevice({ userId: USER_B, sn, model: 'CIS-IP' });
+    await assert.rejects(() => iot.getOwnedIotLatest(USER_A, sn), { code: 'not_found' });
+    assert.equal(await iot.getOwnedIotLatest(USER_B, sn), null);
+    assert.deepEqual(await iot.listOwnedIotMessages(USER_B, sn), []);
+    assert.deepEqual(await getOwnedSleepEpochs(USER_B, sn, nightDate), []);
+    assert.equal(await getOwnedSleepSummary(USER_B, sn, nightDate), null);
+    await query(`INSERT INTO iot_messages (product_key, sn, topic, raw_json)
+      VALUES ('cis_ip', $1, $2, '{"params":{"deviceStatus":{"heart":73}}}')`, [sn, topic]);
+    assert.equal((await iot.listOwnedIotMessages(USER_B, sn)).length, 1);
+  });
+
   test('latest keeps realtime raw and attaches the last SleepReportNew', async () => {
-    await iot.bindIotDevice({ userId: USER_A, sn: '14639369CE28', model: 'CIS IP' });
+    await bindBeforeFixtureMessages('14639369CE28', 'CIS IP');
     const sleepPayload = {
       method: 'thing.property.post',
       params: {
@@ -171,7 +205,7 @@ describe('iot bind', { concurrency: false }, () => {
   });
 
   test('a burst of sleep-only posts does not hide the latest realtime', async () => {
-    await iot.bindIotDevice({ userId: USER_A, sn: '14639369CE30', model: 'CIS-IP' });
+    await bindBeforeFixtureMessages('14639369CE30', 'CIS-IP');
     const realtimePayload = {
       method: 'thing.property.post',
       params: { deviceStatus: { person: 1, pressureLeft: 1600 } },
@@ -201,7 +235,7 @@ describe('iot bind', { concurrency: false }, () => {
   });
 
   test('newer sleep-only property post does not replace realtime', async () => {
-    await iot.bindIotDevice({ userId: USER_A, sn: '14639369CE29', model: 'CIS-IP' });
+    await bindBeforeFixtureMessages('14639369CE29', 'CIS-IP');
     const realtimePayload = {
       method: 'thing.property.post',
       params: { deviceStatus: { person: 1, heart: 61, breathing: 14, pressureLeft: 1594 } },
@@ -242,7 +276,7 @@ describe('iot bind', { concurrency: false }, () => {
         { deviceName: 'ISWB', ISWBSleepReport: [1, 0, 16, 72, 0, 0, 0, 0, 0, 0] },
       ],
     ] as const) {
-      const bound = await iot.bindIotDevice({ userId: USER_A, sn, model });
+      const bound = await bindBeforeFixtureMessages(sn, model);
       await query(
         `INSERT INTO iot_messages (product_key, sn, topic, raw_json, received_at)
          VALUES
@@ -268,7 +302,7 @@ describe('iot bind', { concurrency: false }, () => {
   });
 
   test('latest ignores service invoke even if it is newer', async () => {
-    await iot.bindIotDevice({ userId: USER_A, sn: '14639369CCDC', model: 'CIS-IP' });
+    await bindBeforeFixtureMessages('14639369CCDC', 'CIS-IP');
     const propertyPayload = {
       method: 'thing.property.post',
       params: { deviceStatus: { person: 0, heart: 0, breathing: 0, pressureLeft: 137 } },
@@ -312,7 +346,7 @@ describe('iot bind', { concurrency: false }, () => {
   });
 
   test('latest attaches characteristic separately from realtime', async () => {
-    await iot.bindIotDevice({ userId: USER_A, sn: '94A990CA5268', model: 'CIS ISWB' });
+    await bindBeforeFixtureMessages('94A990CA5268', 'CIS ISWB');
     const configPayload = {
       method: 'thing.property.post',
       params: {

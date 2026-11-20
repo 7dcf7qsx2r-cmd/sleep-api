@@ -1,4 +1,4 @@
-import { query } from '../db/client.js';
+import { query, withTransaction, type SqlQuery } from '../db/client.js';
 import { validateCisServiceCommand } from './iotCommands.js';
 import { IotDownlinkError, publishIotDownlink } from './iotDownlink.js';
 
@@ -82,6 +82,14 @@ function isOnline(lastSeenAt: Date | null): boolean {
   return Date.now() - lastSeenAt.getTime() < ONLINE_MS;
 }
 
+async function withIotBindingLock<T>(sn: string, run: (q: SqlQuery) => Promise<T>): Promise<T> {
+  return withTransaction(async (q) => {
+    await q(`INSERT INTO iot_binding_locks (sn) VALUES ($1) ON CONFLICT (sn) DO NOTHING`, [sn]);
+    await q(`SELECT sn FROM iot_binding_locks WHERE sn = $1 FOR UPDATE`, [sn]);
+    return run(q);
+  });
+}
+
 export async function bindIotDevice(input: {
   userId: string;
   sn: string;
@@ -100,54 +108,55 @@ export async function bindIotDevice(input: {
       throw new IotBindError('invalid_model', '设备型号无效');
     }
   }
-  const registered = await query<{ product_key: string }>(
-    `SELECT product_key FROM iot_devices WHERE sn = $1`,
-    [sn],
-  );
-  const existing = await query<{ user_id: string; product_key: string; model: string | null }>(
-    `SELECT user_id, product_key, model FROM iot_device_bindings WHERE sn = $1`,
-    [sn],
-  );
-  const owner = existing.rows[0]?.user_id;
-  if (owner && owner !== input.userId) {
-    throw new IotBindError('already_bound', '该设备已绑定其他账号');
-  }
-  if (!model && existing.rows[0]?.model) {
-    model = normalizeCisModel(existing.rows[0].model);
-  }
-  const productKey = (
-    productKeyForCisModel(model)
-    || input.productKey?.trim()
-    || existing.rows[0]?.product_key
-    || registered.rows[0]?.product_key
-    || DEFAULT_IOT_PRODUCT_KEY
-  );
   const alias = input.alias?.trim() || null;
-
-  await query(
-    `INSERT INTO iot_device_bindings (product_key, sn, user_id, alias, model, bound_at)
-     VALUES ($1, $2, $3, $4, $5, NOW())
-     ON CONFLICT (product_key, sn) DO UPDATE SET
-       user_id = EXCLUDED.user_id,
-       alias = COALESCE(EXCLUDED.alias, iot_device_bindings.alias),
-       model = COALESCE(EXCLUDED.model, iot_device_bindings.model),
-       bound_at = NOW()`,
-    [productKey, sn, input.userId, alias, model],
-  );
-  await query(
-    `DELETE FROM iot_device_bindings
-     WHERE user_id = $1 AND sn = $2 AND product_key <> $3`,
-    [input.userId, sn, productKey],
-  );
+  const binding = await withIotBindingLock(sn, async (q) => {
+    const registered = await q<{ product_key: string }>(
+      `SELECT product_key FROM iot_devices WHERE sn = $1`,
+      [sn],
+    );
+    const existing = await q<{ user_id: string; product_key: string; model: string | null; bound_at: Date }>(
+      `SELECT user_id, product_key, model, bound_at FROM iot_device_bindings WHERE sn = $1 ORDER BY bound_at DESC`,
+      [sn],
+    );
+    const owner = existing.rows[0]?.user_id;
+    if (owner && existing.rows.some((row) => row.user_id !== input.userId)) {
+      throw new IotBindError('already_bound', '该设备已绑定其他账号');
+    }
+    if (!model && existing.rows[0]?.model) {
+      model = normalizeCisModel(existing.rows[0].model);
+    }
+    const productKey = (
+      productKeyForCisModel(model)
+      || input.productKey?.trim()
+      || existing.rows[0]?.product_key
+      || registered.rows[0]?.product_key
+      || DEFAULT_IOT_PRODUCT_KEY
+    );
+    const result = await q<{ bound_at: Date; alias: string | null }>(
+      `INSERT INTO iot_device_bindings (product_key, sn, user_id, alias, model, bound_at)
+       VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()))
+       ON CONFLICT (product_key, sn) DO UPDATE SET
+         alias = COALESCE(EXCLUDED.alias, iot_device_bindings.alias),
+         model = COALESCE(EXCLUDED.model, iot_device_bindings.model)
+       WHERE iot_device_bindings.user_id = EXCLUDED.user_id
+       RETURNING bound_at, alias`,
+      [productKey, sn, input.userId, alias, model, existing.rows[0]?.bound_at ?? null],
+    );
+    if (result.rowCount === 0) throw new IotBindError('already_bound', '该设备已绑定其他账号');
+    await q(
+      `DELETE FROM iot_device_bindings
+       WHERE user_id = $1 AND sn = $2 AND product_key <> $3`,
+      [input.userId, sn, productKey],
+    );
+    return { productKey, boundAt: result.rows[0]!.bound_at.toISOString(), alias: result.rows[0]!.alias };
+  });
 
   const listed = await listBoundIotDevices(input.userId);
-  const bound = listed.find((d) => d.sn === sn && d.productKey === productKey);
+  const bound = listed.find((d) => d.sn === sn && d.productKey === binding.productKey);
   return bound ?? {
-    productKey,
+    ...binding,
     sn,
-    alias,
     model,
-    boundAt: new Date().toISOString(),
     lastSeenAt: null,
     online: false,
   };
@@ -155,11 +164,11 @@ export async function bindIotDevice(input: {
 
 export async function unbindIotDevice(userId: string, sn: string, _productKey?: string): Promise<void> {
   const id = normalizeIotSn(sn);
-  const { rowCount } = await query(
+  const { rowCount } = await withIotBindingLock(id, (q) => q(
     `DELETE FROM iot_device_bindings
      WHERE user_id = $1 AND sn = $2`,
     [userId, id],
-  );
+  ));
   if (rowCount === 0) {
     throw new IotBindError('not_bound', '未绑定该设备');
   }
@@ -175,12 +184,12 @@ export async function releaseIotBinding(sn: string): Promise<{
   if (!isValidIotSn(id)) {
     throw new IotBindError('invalid_sn', '设备 SN 无效');
   }
-  const { rows } = await query<{ product_key: string }>(
+  const { rows } = await withIotBindingLock(id, (q) => q<{ product_key: string }>(
     `DELETE FROM iot_device_bindings
      WHERE sn = $1
      RETURNING product_key`,
     [id],
-  );
+  ));
   if (rows.length === 0) {
     throw new IotBindError('not_bound', '这台设备当前没有绑定账号');
   }
@@ -211,7 +220,7 @@ export async function listBoundIotDevices(userId: string): Promise<IotBinding[]>
      LEFT JOIN LATERAL (
        SELECT m.received_at
        FROM iot_messages m
-       WHERE m.sn = b.sn
+       WHERE m.sn = b.sn AND m.received_at >= b.bound_at
          AND (m.topic LIKE '%/thing/property/post' OR m.topic LIKE '%/up/realtime')
        ORDER BY m.received_at DESC
        LIMIT 1
@@ -231,21 +240,16 @@ export async function listBoundIotDevices(userId: string): Promise<IotBinding[]>
   }));
 }
 
-async function assertOwned(userId: string, sn: string, productKey?: string): Promise<void> {
-  if (productKey) {
-    const { rows } = await query<{ user_id: string }>(
-      `SELECT user_id FROM iot_device_bindings WHERE product_key = $1 AND sn = $2`,
-      [productKey, sn],
-    );
-    if (rows[0]?.user_id === userId) return;
-  }
-  const { rows } = await query<{ user_id: string }>(
-    `SELECT user_id FROM iot_device_bindings WHERE sn = $1`,
+export async function requireOwnedIotBinding(userId: string, sn: string, q: typeof query = query) {
+  const { rows } = await q<{ user_id: string; bound_at: Date }>(
+    `SELECT user_id, bound_at FROM iot_device_bindings WHERE sn = $1`,
     [sn],
   );
-  if (!rows[0] || rows[0].user_id !== userId) {
+  if (!rows[0] || rows.some((row) => row.user_id !== userId)) {
     throw new IotBindError('not_found', '未绑定该设备');
   }
+  // If old data contains duplicate mappings, use the shortest proven interval.
+  return { boundAt: new Date(Math.max(...rows.map((row) => row.bound_at.getTime()))) };
 }
 
 function iotParams(raw: unknown): Record<string, unknown> | null {
@@ -270,30 +274,31 @@ function payloadHasConfig(raw: unknown): boolean {
 async function getLatestParamRaw(
   sn: string,
   sqlFilter: string,
+  boundAt: Date,
 ): Promise<{ raw: unknown; receivedAt: string } | null> {
   const { rows } = await query<{ raw_json: unknown; received_at: Date }>(
     `SELECT raw_json, received_at
      FROM iot_messages
-     WHERE sn = $1 AND (${sqlFilter})
+     WHERE sn = $1 AND received_at >= $2 AND (${sqlFilter})
      ORDER BY received_at DESC
      LIMIT 1`,
-    [sn],
+    [sn, boundAt],
   );
   const row = rows[0];
   if (!row) return null;
   return { raw: row.raw_json, receivedAt: row.received_at.toISOString() };
 }
 
-function getLatestSleepRaw(sn: string) {
+function getLatestSleepRaw(sn: string, boundAt: Date) {
   return getLatestParamRaw(
     sn,
     `raw_json->'params'->'SleepReportNew' IS NOT NULL
-     OR raw_json->'params'->'sleepReportNew' IS NOT NULL`,
+     OR raw_json->'params'->'sleepReportNew' IS NOT NULL`, boundAt,
   );
 }
 
-function getLatestConfigRaw(sn: string) {
-  return getLatestParamRaw(sn, `raw_json->'params'->'characteristic' IS NOT NULL`);
+function getLatestConfigRaw(sn: string, boundAt: Date) {
+  return getLatestParamRaw(sn, `raw_json->'params'->'characteristic' IS NOT NULL`, boundAt);
 }
 
 const REALTIME_TOPIC_FILTER = `(topic LIKE '%/thing/property/post' OR topic LIKE '%/up/realtime')`;
@@ -326,7 +331,7 @@ const REALTIME_PAYLOAD_FILTER = `(
 const REALTIME_LOOKBACK = 80;
 
 /** 以 iot_messages 流水为准，避免 latest 表未同步时 App 卡在旧物模型。 */
-async function getLatestRealtimeRow(sn: string): Promise<{
+async function getLatestRealtimeRow(sn: string, boundAt: Date): Promise<{
   product_key: string;
   sn: string;
   topic: string;
@@ -344,7 +349,7 @@ async function getLatestRealtimeRow(sn: string): Promise<{
      FROM (
        SELECT product_key, sn, topic, raw_json, received_at
        FROM iot_messages
-       WHERE sn = $1 AND ${REALTIME_TOPIC_FILTER}
+       WHERE sn = $1 AND received_at >= $2 AND ${REALTIME_TOPIC_FILTER}
        ORDER BY received_at DESC
        LIMIT ${REALTIME_LOOKBACK}
      ) recent
@@ -353,7 +358,7 @@ async function getLatestRealtimeRow(sn: string): Promise<{
        CASE WHEN topic LIKE '%/thing/property/post' THEN 0 ELSE 1 END,
        received_at DESC
      LIMIT 1`,
-    [sn],
+    [sn, boundAt],
   );
   return rows[0] ?? null;
 }
@@ -361,20 +366,20 @@ async function getLatestRealtimeRow(sn: string): Promise<{
 export async function getOwnedIotLatest(
   userId: string,
   sn: string,
-  productKey?: string,
+  _productKey?: string,
 ): Promise<IotLatestMessage | null> {
   const id = normalizeIotSn(sn);
-  await assertOwned(userId, id, productKey);
-  const row = await getLatestRealtimeRow(id);
+  const { boundAt } = await requireOwnedIotBinding(userId, id);
+  const row = await getLatestRealtimeRow(id, boundAt);
   if (!row) return null;
   const receivedAt = row.received_at.toISOString();
   const [sleep, config] = await Promise.all([
     payloadHasSleepReport(row.raw_json)
       ? Promise.resolve({ raw: row.raw_json, receivedAt })
-      : getLatestSleepRaw(id),
+      : getLatestSleepRaw(id, boundAt),
     payloadHasConfig(row.raw_json)
       ? Promise.resolve({ raw: row.raw_json, receivedAt })
-      : getLatestConfigRaw(id),
+      : getLatestConfigRaw(id, boundAt),
   ]);
   return {
     productKey: row.product_key,
@@ -390,11 +395,11 @@ export async function getOwnedIotLatest(
 export async function listOwnedIotMessages(
   userId: string,
   sn: string,
-  productKey?: string,
+  _productKey?: string,
   limit = 50,
 ): Promise<IotLatestMessage[]> {
   const id = normalizeIotSn(sn);
-  await assertOwned(userId, id, productKey);
+  const { boundAt } = await requireOwnedIotBinding(userId, id);
   const clamped = Math.min(Math.max(Math.floor(limit), 1), 200);
   const { rows } = await query<{
     product_key: string;
@@ -405,10 +410,10 @@ export async function listOwnedIotMessages(
   }>(
     `SELECT product_key, sn, topic, raw_json, received_at
      FROM iot_messages
-     WHERE sn = $1
+     WHERE sn = $1 AND received_at >= $3
      ORDER BY received_at DESC
      LIMIT $2`,
-    [id, clamped],
+    [id, clamped, boundAt],
   );
   return rows.map((row) => ({
     productKey: row.product_key,
@@ -434,7 +439,7 @@ export async function invokeOwnedIotCommand(input: {
   if (!service) {
     throw new IotBindError('invalid_command', '缺少服务名');
   }
-  await assertOwned(input.userId, sn, input.productKey);
+  await requireOwnedIotBinding(input.userId, sn);
   const { rows } = await query<{ product_key: string; model: string | null }>(
     `SELECT product_key, model FROM iot_device_bindings
      WHERE sn = $1 AND user_id = $2

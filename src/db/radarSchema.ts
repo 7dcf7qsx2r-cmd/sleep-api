@@ -59,4 +59,14 @@ export const RADAR_MIGRATION_STATEMENTS = [
   `ALTER TABLE radar_sleep_reports ADD COLUMN IF NOT EXISTS radar_number INT NOT NULL DEFAULT 1`,
   `CREATE INDEX IF NOT EXISTS idx_radar_reports_mac ON radar_sleep_reports (mac, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_radar_reports_mac_radar ON radar_sleep_reports (mac, radar_number, created_at DESC)`,
+
+  // Only trusted provisioning may create a grant after verifying device possession.
+  `CREATE TABLE IF NOT EXISTS radar_device_bindings (
+    mac TEXT NOT NULL CHECK (mac ~ '^[0-9A-F]{12}$'),
+    radar_number INT NOT NULL CHECK (radar_number IN (1, 2)),
+    user_id UUID NOT NULL,
+    bound_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (mac, radar_number)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_radar_device_bindings_user ON radar_device_bindings (user_id)`,
 ];
