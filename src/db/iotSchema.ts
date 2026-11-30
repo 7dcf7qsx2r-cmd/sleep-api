@@ -1,3 +1,5 @@
+import { IOT_MONITOR_MIGRATION_STATEMENTS } from './iotMonitorSchema.js';
+
 /** Keep in sync with sleep-mqtt/auth/src/schema.ts */
 export const IOT_MIGRATION_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS iot_products (
@@ -105,4 +107,5 @@ export const IOT_MIGRATION_STATEMENTS = [
     PRIMARY KEY (sn, night_date)
   )`,
   `ALTER TABLE iot_sleep_sessions ADD COLUMN IF NOT EXISTS evidence_json JSONB`,
+  ...IOT_MONITOR_MIGRATION_STATEMENTS,
 ];

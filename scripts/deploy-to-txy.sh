@@ -15,6 +15,7 @@ echo "=========================================="
 rsync -avz --delete \
   --exclude node_modules \
   --exclude data \
+  --exclude /uploads/ \
   --exclude .env \
   --exclude dist \
   --exclude .git \

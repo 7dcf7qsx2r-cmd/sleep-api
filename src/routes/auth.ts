@@ -370,6 +370,7 @@ authRoutes.post('/account/delete', requireAuth, async (c) => {
 
 authRoutes.post(
   '/merge-guest',
+  requireAuth,
   zValidator(
     'json',
     z.object({
@@ -382,17 +383,10 @@ authRoutes.post(
       return c.json({ error: 'invalid_guest_token' }, 400);
     }
 
-    const header = c.req.header('Authorization');
-    const userToken = header?.startsWith('Bearer ') ? header.slice(7) : null;
-    if (!userToken) {
-      return c.json({ error: 'unauthorized' }, 401);
-    }
-    const userPayload = await verifyToken(userToken);
-    if (!userPayload || userPayload.type !== 'user') {
-      return c.json({ error: 'user_token_required' }, 401);
-    }
-
-    await copyBlobsFromGuestToUser(guestPayload.sub, userPayload.sub);
+    const userPayload = c.get('auth');
+    if (userPayload.type !== 'user') return c.json({ error: 'user_token_required' }, 403);
+    const merged = await copyBlobsFromGuestToUser(guestPayload.sub, userPayload.sub);
+    if (!merged) return c.json({ error: 'guest_merge_unavailable' }, 409);
     await ensureEnergyAccount(userPayload.sub);
 
     return c.json({

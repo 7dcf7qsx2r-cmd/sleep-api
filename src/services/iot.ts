@@ -82,7 +82,7 @@ function isOnline(lastSeenAt: Date | null): boolean {
   return Date.now() - lastSeenAt.getTime() < ONLINE_MS;
 }
 
-async function withIotBindingLock<T>(sn: string, run: (q: SqlQuery) => Promise<T>): Promise<T> {
+export async function withIotBindingLock<T>(sn: string, run: (q: SqlQuery) => Promise<T>): Promise<T> {
   return withTransaction(async (q) => {
     await q(`INSERT INTO iot_binding_locks (sn) VALUES ($1) ON CONFLICT (sn) DO NOTHING`, [sn]);
     await q(`SELECT sn FROM iot_binding_locks WHERE sn = $1 FOR UPDATE`, [sn]);

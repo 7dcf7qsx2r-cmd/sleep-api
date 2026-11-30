@@ -10,6 +10,7 @@ import { adminUploadRoutes } from './uploads.js';
 import { adminSleepInterventionRoutes } from './sleepIntervention.js';
 import { adminVoiceMetricsRoutes } from './voiceMetrics.js';
 import { adminIotWatchRoutes } from './iotWatch.js';
+import { adminIotMonitorRoutes } from './iotMonitor.js';
 import { adminCbtiRoutes } from './cbti.js';
 
 export const adminRoutes = new Hono();
@@ -17,6 +18,7 @@ export const adminRoutes = new Hono();
 adminRoutes.get('/health', (c) => c.json({ ok: true, app: 'sleep-admin-api' }));
 
 adminRoutes.route('/iot-watch', adminIotWatchRoutes);
+adminRoutes.route('/iot', adminIotMonitorRoutes);
 adminRoutes.route('/auth', adminAuthRoutes);
 adminRoutes.route('/users', adminUserRoutes);
 adminRoutes.route('/products', adminProductRoutes);

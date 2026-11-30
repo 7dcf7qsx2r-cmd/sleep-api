@@ -97,11 +97,17 @@ export function buildAppPayParams(cfg: AlipayConfig, biz: {
   }, cfg.appPrivateKey);
 }
 
-export function verifyAlipayNotify(payload: AlipayNotifyPayload, alipayPublicKey: string): boolean {
+export function verifyAlipayNotify(
+  payload: AlipayNotifyPayload,
+  alipayPublicKey: string,
+  appId?: string,
+): boolean {
   const sign = payload.sign;
   if (!sign) return false;
   const content = buildSignedContent(payload, ['sign', 'sign_type']);
-  return verifyRsa2(content, sign, alipayPublicKey);
+  if (!verifyRsa2(content, sign, alipayPublicKey)) return false;
+  if (appId && payload.app_id !== appId) return false;
+  return true;
 }
 
 export function isPaidTradeStatus(status: string | undefined): boolean {
@@ -148,4 +154,52 @@ export async function queryAlipayTrade(cfg: AlipayConfig, outTradeNo: string): P
     code: data.code,
     msg: data.msg,
   };
+}
+
+async function callAlipay(
+  cfg: AlipayConfig,
+  method: string,
+  biz: Record<string, string>,
+): Promise<Record<string, string | undefined>> {
+  const params = signRequestParams({
+    app_id: cfg.appId,
+    method,
+    charset: 'utf-8',
+    sign_type: 'RSA2',
+    timestamp: shanghaiTimestamp(),
+    version: '1.0',
+    biz_content: JSON.stringify(biz),
+  }, cfg.appPrivateKey);
+  const res = await fetch(cfg.gateway, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+    body: new URLSearchParams(params),
+  });
+  const json = await res.json() as Record<string, Record<string, string | undefined> | undefined>;
+  const key = `${method.replaceAll('.', '_')}_response`;
+  return json[key] ?? {};
+}
+
+export async function refundAlipayTrade(cfg: AlipayConfig, input: {
+  outTradeNo: string;
+  refundAmount: string;
+  outRequestNo: string;
+  reason: string;
+}): Promise<{ ok: true } | { ok: false; message: string }> {
+  const data = await callAlipay(cfg, 'alipay.trade.refund', {
+    out_trade_no: input.outTradeNo,
+    refund_amount: input.refundAmount,
+    out_request_no: input.outRequestNo,
+    refund_reason: input.reason,
+  });
+  if (data.code === '10000') return { ok: true };
+  return { ok: false, message: data.sub_msg || data.msg || '支付宝退款失败' };
+}
+
+export async function closeAlipayTrade(cfg: AlipayConfig, outTradeNo: string): Promise<void> {
+  try {
+    await callAlipay(cfg, 'alipay.trade.close', { out_trade_no: outTradeNo });
+  } catch {
+    // 关单失败时仍以查询结果决定能否取消本地待支付订单。
+  }
 }

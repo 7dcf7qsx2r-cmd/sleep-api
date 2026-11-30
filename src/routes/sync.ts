@@ -2,24 +2,45 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { requireAuth, type AuthVariables } from '../middleware/auth.js';
+import { query } from '../db/client.js';
 import { ownerFromAuth } from '../lib/owner.js';
 import {
   listBlobs,
+  canAccessPrivateSync,
+  type DataBlobRow,
   listBlobsSince,
-  upsertBlob,
+  upsertAuthorizedSyncBlob,
   SYNC_DOMAINS,
   type SyncDomain,
 } from '../services/dataBlob.js';
+import { isMemoryPrivateDomain, isValidMemorySyncData, memoryForLegacyClient, mergeMemorySyncData } from '../services/memorySync.js';
 import { ensureEnergyAccount } from '../services/energy.js';
 
 export const syncRoutes = new Hono<{ Variables: AuthVariables }>();
 
-syncRoutes.use('*', requireAuth);
+syncRoutes.use('*', requireAuth, async (c, next) => {
+  const auth = c.get('auth');
+  if (auth.type === 'guest') {
+    const guest = await query<{ id: string }>(
+      'SELECT id FROM guest_sessions WHERE id = $1 AND merged_to_user_id IS NULL', [auth.sub],
+    );
+    if (!guest.rows.length) return c.json({ error: 'guest_session_inactive' }, 401);
+  }
+  await next();
+});
+
+function visibleBlobs(blobs: DataBlobRow[], privateSync: boolean, modern: boolean): DataBlobRow[] {
+  return blobs.filter((blob) => privateSync || !isMemoryPrivateDomain(blob.domain)).map((blob) => {
+    if (!modern && blob.domain === 'user_memory') return { ...blob, data: memoryForLegacyClient(blob.data) };
+    if (blob.domain === 'user_facts') return { ...blob, data: mergeMemorySyncData(blob.domain, blob.data, null) };
+    return blob;
+  });
+}
 
 syncRoutes.get('/bootstrap', async (c) => {
   const auth = c.get('auth');
   const owner = ownerFromAuth(auth);
-  const blobs = await listBlobs(owner);
+  const blobs = visibleBlobs(await listBlobs(owner), await canAccessPrivateSync(owner), c.req.query('memoryVersion') === '2');
 
   let energy = null;
   if (auth.type === 'user') {
@@ -49,7 +70,7 @@ syncRoutes.get('/delta', async (c) => {
     return c.json({ error: 'invalid_since' }, 400);
   }
 
-  const blobs = await listBlobsSince(owner, since);
+  const blobs = visibleBlobs(await listBlobsSince(owner, since), await canAccessPrivateSync(owner), c.req.query('memoryVersion') === '2');
   let energy = null;
   if (auth.type === 'user') {
     energy = await ensureEnergyAccount(auth.sub);
@@ -81,7 +102,11 @@ syncRoutes.put(
     }
 
     const body = c.req.valid('json');
-    const result = await upsertBlob(owner, domain, body.version, body.data);
+    if (!isValidMemorySyncData(domain, body.data)) {
+      return c.json({ error: 'invalid_sync_data' }, 400);
+    }
+    const result = await upsertAuthorizedSyncBlob(owner, domain, body.version, body.data);
+    if (!result) return c.json({ error: 'cloud_sync_consent_required' }, 403);
 
     if (!result.ok) {
       return c.json({

@@ -81,6 +81,7 @@ adminOrderRoutes.post(
       adminUserId: auth.sub,
     });
     if (!result) return c.json({ error: 'not_found', message: '订单不存在' }, 404);
+    if ('error' in result) return c.json({ error: result.error, message: result.message }, 400);
     await writeAdminAuditLog({
       adminUserId: auth.sub,
       action: `order.${body.status}`,

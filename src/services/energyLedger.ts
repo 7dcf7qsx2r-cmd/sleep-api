@@ -1,4 +1,4 @@
-import { query, pool } from '../db/client.js';
+import { query, pool, type SqlQuery } from '../db/client.js';
 import { getTaskDef, ENERGY_TASKS } from '../config/energyTasks.js';
 import {
   ensureEnergyAccount,
@@ -163,6 +163,64 @@ export async function getTaskProgress(userId: string) {
       isCompleted: completedCount >= t.dailyLimit,
     };
   });
+}
+
+export async function changeEnergyBalance(
+  q: SqlQuery,
+  input: {
+    userId: string;
+    amount: number;
+    type: 'spend' | 'refund';
+    description: string;
+    sourceId: string;
+  },
+): Promise<{ ok: true; duplicate: boolean } | { ok: false; error: 'insufficient_balance' | 'invalid_amount' }> {
+  const amount = Math.round(input.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { ok: false, error: 'invalid_amount' };
+  }
+
+  const acc = await q<{ balance: number }>(
+    `SELECT balance FROM energy_accounts WHERE user_id = $1 FOR UPDATE`,
+    [input.userId],
+  );
+  if (!acc.rows[0]) return { ok: false, error: 'insufficient_balance' };
+  if (input.type === 'spend' && acc.rows[0].balance < amount) {
+    return { ok: false, error: 'insufficient_balance' };
+  }
+
+  const dup = await q<{ id: string }>(
+    `SELECT id FROM energy_transactions WHERE user_id = $1 AND source_id = $2`,
+    [input.userId, input.sourceId],
+  );
+  if (dup.rows[0]) return { ok: true, duplicate: true };
+
+  const inserted = await q<{ id: string }>(
+    `INSERT INTO energy_transactions (user_id, type, amount, description, source_id)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (user_id, source_id) WHERE source_id IS NOT NULL DO NOTHING
+     RETURNING id`,
+    [input.userId, input.type, amount, input.description, input.sourceId],
+  );
+  if (!inserted.rows[0]) return { ok: true, duplicate: true };
+
+  if (input.type === 'spend') {
+    await q(
+      `UPDATE energy_accounts
+       SET balance = balance - $2, total_spent = total_spent + $2,
+           version = version + 1, updated_at = NOW()
+       WHERE user_id = $1`,
+      [input.userId, amount],
+    );
+  } else {
+    await q(
+      `UPDATE energy_accounts
+       SET balance = balance + $2, version = version + 1, updated_at = NOW()
+       WHERE user_id = $1`,
+      [input.userId, amount],
+    );
+  }
+  return { ok: true, duplicate: false };
 }
 
 export async function spendEnergy(

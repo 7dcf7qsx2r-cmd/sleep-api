@@ -1,16 +1,19 @@
 import { randomBytes } from 'node:crypto';
-import { query } from '../db/client.js';
+import { query, withTransaction, type SqlQuery } from '../db/client.js';
 import { config } from '../config.js';
 import type { ShopProduct } from '../config/shopProducts.js';
 import {
   buildAppPayParams,
+  closeAlipayTrade,
   isAlipayConfigured,
   isPaidTradeStatus,
   queryAlipayTrade,
+  refundAlipayTrade,
   toOrderString,
   verifyAlipayNotify,
 } from '../lib/alipay.js';
-import { spendEnergy } from './energyLedger.js';
+import { changeEnergyBalance } from './energyLedger.js';
+import { ensureEnergyAccount, getEnergyAccount } from './energy.js';
 
 interface ShopProductRow {
   id: string;
@@ -130,7 +133,7 @@ function normalizeAddressSnapshot(input?: ShippingAddressSnapshot | null) {
   };
 }
 
-function productSnapshot(product: ShopProduct) {
+function productSnapshot(product: ShopProduct, stockReserved = false) {
   return {
     id: product.id,
     category: product.category,
@@ -139,7 +142,56 @@ function productSnapshot(product: ShopProduct) {
     summary: product.summary,
     energyPrice: product.energyPrice,
     rmbPrice: product.rmbPrice,
+    stockReserved,
   };
+}
+
+class ShopFlowError extends Error {
+  constructor(
+    readonly code: 'product_not_found' | 'insufficient_stock' | 'insufficient_balance' | 'invalid_amount' | 'empty_cart' | 'refund_failed',
+    readonly messageText = '',
+  ) {
+    super(messageText || code);
+  }
+}
+
+const PRODUCT_COLUMNS = `id, category, icon, name, summary, description, ai_reason, shop_name,
+            image_slides, details, energy_price, original_energy_price,
+            rmb_price, original_rmb_price, stock, status, sort_order`;
+
+function mergePurchaseItems(items: Array<{ productId: string; quantity?: number }>) {
+  const merged = new Map<string, number>();
+  for (const item of items) {
+    const productId = item.productId.trim();
+    if (!productId) continue;
+    const quantity = Math.max(1, Math.min(item.quantity ?? 1, 99));
+    merged.set(productId, Math.min(99, (merged.get(productId) ?? 0) + quantity));
+  }
+  return [...merged.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([productId, quantity]) => ({ productId, quantity }));
+}
+
+function stockWasReserved(snapshot: unknown): boolean {
+  return Boolean(
+    snapshot
+    && typeof snapshot === 'object'
+    && (snapshot as { stockReserved?: unknown }).stockReserved === true,
+  );
+}
+
+async function restoreReservedStock(
+  q: SqlQuery,
+  row: { product_id: string; quantity: number; product_snapshot_json: unknown },
+) {
+  if (!stockWasReserved(row.product_snapshot_json)) return;
+  await q(
+    `UPDATE shop_products
+     SET stock = CASE WHEN stock IS NULL THEN NULL ELSE stock + $2 END,
+         updated_at = NOW()
+     WHERE id = $1`,
+    [row.product_id, row.quantity],
+  );
 }
 
 async function writeOrderEvent(params: {
@@ -151,8 +203,8 @@ async function writeOrderEvent(params: {
   actorType?: 'system' | 'admin' | 'user';
   actorId?: string;
   metadata?: unknown;
-}) {
-  await query(
+}, q: SqlQuery = query) {
+  await q(
     `INSERT INTO shop_order_events
       (order_id, event_type, before_status, after_status, note, actor_type, actor_id, metadata_json)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
@@ -303,103 +355,102 @@ export async function setProductStatus(productId: string, status: 'draft' | 'pub
 
 export async function purchaseWithEnergy(
   userId: string,
-  productId: string,
-  quantity = 1,
+  items: Array<{ productId: string; quantity?: number }>,
   addressSnapshot?: ShippingAddressSnapshot | null,
 ) {
-  const product = await getProduct(productId);
-  if (!product) {
-    return { success: false, error: 'product_not_found' as const };
+  const merged = mergePurchaseItems(items);
+  if (!merged.length) return { success: false as const, error: 'empty_cart' as const };
+  await ensureEnergyAccount(userId);
+
+  try {
+    const orderIds = await withTransaction(async (q) => {
+      const resolved: Array<{ product: ShopProduct; quantity: number; reserve: boolean }> = [];
+      for (const item of merged) {
+        const locked = await q<ShopProductRow>(
+          `SELECT ${PRODUCT_COLUMNS} FROM shop_products WHERE id = $1 FOR UPDATE`,
+          [item.productId],
+        );
+        const row = locked.rows[0];
+        if (!row || row.status !== 'published') throw new ShopFlowError('product_not_found');
+        const product = mapProduct(row);
+        if (product.stock != null && product.stock < item.quantity) throw new ShopFlowError('insufficient_stock');
+        resolved.push({ product, quantity: item.quantity, reserve: product.stock != null });
+      }
+
+      const energySpent = resolved.reduce((sum, row) => sum + row.product.energyPrice * row.quantity, 0);
+      if (energySpent <= 0) throw new ShopFlowError('invalid_amount');
+      const description = resolved.length === 1
+        ? `购买商品：${resolved[0]!.product.name}${resolved[0]!.quantity > 1 ? ` x${resolved[0]!.quantity}` : ''}`
+        : `购买商品：${resolved.length} 件`;
+      const spent = await changeEnergyBalance(q, {
+        userId,
+        amount: energySpent,
+        type: 'spend',
+        description,
+        sourceId: `shop:energy:${Date.now()}:${randomBytes(4).toString('hex')}`,
+      });
+      if (!spent.ok || spent.duplicate) throw new ShopFlowError('insufficient_balance');
+
+      const ids: string[] = [];
+      const addressJson = JSON.stringify(normalizeAddressSnapshot(addressSnapshot));
+      for (const row of resolved) {
+        if (row.reserve) {
+          const updated = await q(
+            `UPDATE shop_products
+             SET stock = stock - $2, updated_at = NOW()
+             WHERE id = $1 AND stock >= $2`,
+            [row.product.id, row.quantity],
+          );
+          if ((updated.rowCount ?? 0) < 1) throw new ShopFlowError('insufficient_stock');
+        }
+        const inserted = await q<{ id: string }>(
+          `INSERT INTO shop_orders
+            (user_id, product_id, payment_method, quantity, energy_spent, status, product_snapshot_json, address_snapshot_json)
+           VALUES ($1, $2, 'energy', $3, $4, 'completed', $5::jsonb, $6::jsonb)
+           RETURNING id`,
+          [
+            userId,
+            row.product.id,
+            row.quantity,
+            row.product.energyPrice * row.quantity,
+            JSON.stringify(productSnapshot(row.product, row.reserve)),
+            addressJson,
+          ],
+        );
+        const orderId = inserted.rows[0]!.id;
+        ids.push(orderId);
+        await writeOrderEvent({
+          orderId,
+          eventType: 'created',
+          afterStatus: 'completed',
+          actorType: 'user',
+          actorId: userId,
+          metadata: { paymentMethod: 'energy', productId: row.product.id, quantity: row.quantity },
+        }, q);
+      }
+      return ids;
+    });
+
+    return {
+      success: true as const,
+      orderId: orderIds[0]!,
+      orderIds,
+      account: await getEnergyAccount(userId),
+    };
+  } catch (err) {
+    if (err instanceof ShopFlowError) {
+      return {
+        success: false as const,
+        error: err.code,
+        account: err.code === 'insufficient_balance' ? await getEnergyAccount(userId) : undefined,
+      };
+    }
+    throw err;
   }
-  const count = Math.max(1, Math.min(quantity, 99));
-  const energySpent = product.energyPrice * count;
-
-  const sourceId = `shop:energy:${productId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
-  const spend = await spendEnergy(
-    userId,
-    energySpent,
-    count > 1 ? `购买商品：${product.name} x${count}` : `购买商品：${product.name}`,
-    sourceId,
-  );
-
-  if (!spend.success) {
-    return { success: false, error: 'insufficient_balance' as const, account: spend.account };
-  }
-
-  const order = await query<{ id: string }>(
-    `INSERT INTO shop_orders (user_id, product_id, payment_method, quantity, energy_spent, status, product_snapshot_json, address_snapshot_json)
-     VALUES ($1, $2, 'energy', $3, $4, 'completed', $5::jsonb, $6::jsonb)
-     RETURNING id`,
-    [
-      userId,
-      productId,
-      count,
-      energySpent,
-      JSON.stringify(productSnapshot(product)),
-      JSON.stringify(normalizeAddressSnapshot(addressSnapshot)),
-    ],
-  );
-  await writeOrderEvent({
-    orderId: order.rows[0]!.id,
-    eventType: 'created',
-    afterStatus: 'completed',
-    actorType: 'user',
-    actorId: userId,
-    metadata: { paymentMethod: 'energy', productId, quantity: count },
-  });
-
-  return {
-    success: true,
-    orderId: order.rows[0]!.id,
-    product,
-    account: spend.account,
-  };
 }
 
-export async function purchaseSandboxRmb(
-  userId: string,
-  productId: string,
-  quantity = 1,
-  addressSnapshot?: ShippingAddressSnapshot | null,
-) {
-  const product = await getProduct(productId);
-  if (!product) {
-    return { success: false, error: 'product_not_found' as const };
-  }
-
-  const count = Math.max(1, Math.min(quantity, 99));
-  const order = await query<{ id: string }>(
-    `INSERT INTO shop_orders (user_id, product_id, payment_method, quantity, rmb_amount, status, product_snapshot_json, address_snapshot_json)
-     VALUES ($1, $2, 'sandbox_wechat', $3, $4, 'completed', $5::jsonb, $6::jsonb)
-     RETURNING id`,
-    [
-      userId,
-      productId,
-      count,
-      product.rmbPrice * count,
-      JSON.stringify(productSnapshot(product)),
-      JSON.stringify(normalizeAddressSnapshot(addressSnapshot)),
-    ],
-  );
-  await writeOrderEvent({
-    orderId: order.rows[0]!.id,
-    eventType: 'created',
-    afterStatus: 'completed',
-    actorType: 'user',
-    actorId: userId,
-    metadata: { paymentMethod: 'sandbox_wechat', productId, quantity: count },
-  });
-
-  const { ensureEnergyAccount } = await import('./energy.js');
-  const account = await ensureEnergyAccount(userId);
-
-  return {
-    success: true,
-    orderId: order.rows[0]!.id,
-    product,
-    account,
-    sandbox: true,
-  };
+export async function purchaseSandboxRmb() {
+  return { success: false as const, error: 'payment_unavailable' as const };
 }
 
 function toCents(value: string | number): number {
@@ -422,131 +473,231 @@ export async function createAlipayAppPayment(
   if (!isAlipayConfigured(config.alipay)) {
     return { success: false as const, error: 'alipay_not_configured' as const };
   }
-  if (!items.length) {
+  const merged = mergePurchaseItems(items);
+  if (!merged.length) {
     return { success: false as const, error: 'empty_cart' as const };
   }
 
-  const resolved: Array<{ product: ShopProduct; quantity: number }> = [];
-  for (const item of items) {
-    const product = await getProduct(item.productId);
-    if (!product) {
-      return { success: false as const, error: 'product_not_found' as const };
+  let created: { outTradeNo: string; orderIds: string[]; totalAmount: number; subject: string };
+  try {
+    created = await withTransaction(async (q) => {
+      const resolved: Array<{ product: ShopProduct; quantity: number; reserve: boolean }> = [];
+      for (const item of merged) {
+        const locked = await q<ShopProductRow>(
+          `SELECT ${PRODUCT_COLUMNS} FROM shop_products WHERE id = $1 FOR UPDATE`,
+          [item.productId],
+        );
+        const row = locked.rows[0];
+        if (!row || row.status !== 'published') throw new ShopFlowError('product_not_found');
+        const product = mapProduct(row);
+        if (product.stock != null && product.stock < item.quantity) throw new ShopFlowError('insufficient_stock');
+        resolved.push({ product, quantity: item.quantity, reserve: product.stock != null });
+      }
+
+      const totalAmount = resolved.reduce((sum, row) => sum + row.product.rmbPrice * row.quantity, 0);
+      if (totalAmount <= 0) throw new ShopFlowError('invalid_amount');
+      const outTradeNo = newOutTradeNo();
+      const subject = resolved.length === 1
+        ? `${resolved[0]!.product.name}${resolved[0]!.quantity > 1 ? ` x${resolved[0]!.quantity}` : ''}`
+        : `小眠商城 ${resolved.length} 件商品`;
+      const orderIds: string[] = [];
+      const addressJson = JSON.stringify(normalizeAddressSnapshot(addressSnapshot));
+
+      for (const row of resolved) {
+        if (row.reserve) {
+          const updated = await q(
+            `UPDATE shop_products
+             SET stock = stock - $2, updated_at = NOW()
+             WHERE id = $1 AND stock >= $2`,
+            [row.product.id, row.quantity],
+          );
+          if ((updated.rowCount ?? 0) < 1) throw new ShopFlowError('insufficient_stock');
+        }
+        const inserted = await q<{ id: string }>(
+          `INSERT INTO shop_orders
+            (user_id, product_id, payment_method, quantity, rmb_amount, status,
+             product_snapshot_json, address_snapshot_json, out_trade_no)
+           VALUES ($1, $2, 'alipay', $3, $4, 'pending', $5::jsonb, $6::jsonb, $7)
+           RETURNING id`,
+          [
+            userId,
+            row.product.id,
+            row.quantity,
+            row.product.rmbPrice * row.quantity,
+            JSON.stringify(productSnapshot(row.product, row.reserve)),
+            addressJson,
+            outTradeNo,
+          ],
+        );
+        const orderId = inserted.rows[0]!.id;
+        orderIds.push(orderId);
+        await writeOrderEvent({
+          orderId,
+          eventType: 'created',
+          afterStatus: 'pending',
+          actorType: 'user',
+          actorId: userId,
+          metadata: { paymentMethod: 'alipay', productId: row.product.id, quantity: row.quantity, outTradeNo },
+        }, q);
+      }
+      return { outTradeNo, orderIds, totalAmount, subject };
+    });
+  } catch (err) {
+    if (err instanceof ShopFlowError) return { success: false as const, error: err.code };
+    throw err;
+  }
+
+  try {
+    const params = buildAppPayParams(config.alipay, {
+      outTradeNo: created.outTradeNo,
+      totalAmount: formatRmbAmount(created.totalAmount),
+      subject: created.subject.slice(0, 256),
+    });
+    return {
+      success: true as const,
+      outTradeNo: created.outTradeNo,
+      orderIds: created.orderIds,
+      orderString: toOrderString(params),
+      totalAmount: formatRmbAmount(created.totalAmount),
+      subject: created.subject,
+    };
+  } catch (err) {
+    await cancelPendingAlipayOrders(userId, created.outTradeNo);
+    throw err;
+  }
+}
+
+export async function cancelPendingAlipayOrders(userId: string, outTradeNo: string) {
+  const owned = await query<{ id: string; status: string }>(
+    `SELECT id, status FROM shop_orders WHERE user_id = $1 AND out_trade_no = $2`,
+    [userId, outTradeNo],
+  );
+  if (!owned.rows.length) return { success: false as const, error: 'not_found' as const };
+  if (owned.rows.some((row) => row.status === 'completed')) {
+    return { success: false as const, error: 'already_paid' as const };
+  }
+
+  if (isAlipayConfigured(config.alipay)) {
+    const queried = await queryAlipayTrade(config.alipay, outTradeNo);
+    if (queried.code === '10000' && isPaidTradeStatus(queried.tradeStatus)) {
+      await markAlipayOrdersPaid(outTradeNo, queried.tradeNo, queried.totalAmount);
+      return { success: false as const, error: 'already_paid' as const };
     }
-    resolved.push({
-      product,
-      quantity: Math.max(1, Math.min(item.quantity ?? 1, 99)),
-    });
+    const unpaid = queried.code === '40004'
+      || (queried.code === '10000' && !isPaidTradeStatus(queried.tradeStatus));
+    if (!unpaid) return { success: false as const, error: 'cancel_unavailable' as const };
+    await closeAlipayTrade(config.alipay, outTradeNo);
   }
 
-  const totalAmount = resolved.reduce((sum, row) => sum + row.product.rmbPrice * row.quantity, 0);
-  if (totalAmount <= 0) {
-    return { success: false as const, error: 'invalid_amount' as const };
-  }
-
-  const outTradeNo = newOutTradeNo();
-  const subject = resolved.length === 1
-    ? `${resolved[0]!.product.name}${resolved[0]!.quantity > 1 ? ` x${resolved[0]!.quantity}` : ''}`
-    : `小眠商城 ${resolved.length} 件商品`;
-  const orderIds: string[] = [];
-
-  for (const row of resolved) {
-    const inserted = await query<{ id: string }>(
-      `INSERT INTO shop_orders
-        (user_id, product_id, payment_method, quantity, rmb_amount, status,
-         product_snapshot_json, address_snapshot_json, out_trade_no)
-       VALUES ($1, $2, 'alipay', $3, $4, 'pending', $5::jsonb, $6::jsonb, $7)
-       RETURNING id`,
-      [
-        userId,
-        row.product.id,
-        row.quantity,
-        row.product.rmbPrice * row.quantity,
-        JSON.stringify(productSnapshot(row.product)),
-        JSON.stringify(normalizeAddressSnapshot(addressSnapshot)),
-        outTradeNo,
-      ],
+  return withTransaction(async (q) => {
+    const rows = await q<{
+      id: string;
+      status: string;
+      product_id: string;
+      quantity: number;
+      product_snapshot_json: unknown;
+    }>(
+      `SELECT id, status, product_id, quantity, product_snapshot_json
+       FROM shop_orders
+       WHERE user_id = $1 AND out_trade_no = $2
+       FOR UPDATE`,
+      [userId, outTradeNo],
     );
-    const orderId = inserted.rows[0]!.id;
-    orderIds.push(orderId);
-    await writeOrderEvent({
-      orderId,
-      eventType: 'created',
-      afterStatus: 'pending',
-      actorType: 'user',
-      actorId: userId,
-      metadata: { paymentMethod: 'alipay', productId: row.product.id, quantity: row.quantity, outTradeNo },
-    });
-  }
-
-  const params = buildAppPayParams(config.alipay, {
-    outTradeNo,
-    totalAmount: formatRmbAmount(totalAmount),
-    subject: subject.slice(0, 256),
+    if (rows.rows.some((row) => row.status === 'completed')) {
+      return { success: false as const, error: 'already_paid' as const };
+    }
+    let cancelled = 0;
+    for (const row of rows.rows) {
+      if (row.status !== 'pending') continue;
+      await q(
+        `UPDATE shop_orders SET status = 'cancelled', updated_at = NOW() WHERE id = $1`,
+        [row.id],
+      );
+      await restoreReservedStock(q, row);
+      await writeOrderEvent({
+        orderId: row.id,
+        eventType: 'cancelled',
+        beforeStatus: 'pending',
+        afterStatus: 'cancelled',
+        actorType: 'user',
+        actorId: userId,
+        metadata: { outTradeNo },
+      }, q);
+      cancelled += 1;
+    }
+    return { success: true as const, cancelled };
   });
-
-  return {
-    success: true as const,
-    outTradeNo,
-    orderIds,
-    orderString: toOrderString(params),
-    totalAmount: formatRmbAmount(totalAmount),
-    subject,
-  };
 }
 
 async function markAlipayOrdersPaid(outTradeNo: string, alipayTradeNo: string | undefined, totalAmount: string | undefined) {
-  const pending = await query<{
-    id: string;
-    status: string;
-    rmb_amount: string;
-  }>(
-    `SELECT id, status, rmb_amount::text AS rmb_amount
-     FROM shop_orders
-     WHERE out_trade_no = $1`,
-    [outTradeNo],
-  );
-  if (!pending.rows.length) {
-    return { ok: false as const, error: 'order_not_found' as const };
-  }
+  return withTransaction(async (q) => {
+    const pending = await q<{
+      id: string;
+      status: string;
+      rmb_amount: string;
+      quantity: number;
+      product_id: string;
+      product_snapshot_json: unknown;
+    }>(
+      `SELECT id, status, rmb_amount::text AS rmb_amount, quantity, product_id, product_snapshot_json
+       FROM shop_orders
+       WHERE out_trade_no = $1
+       FOR UPDATE`,
+      [outTradeNo],
+    );
+    if (!pending.rows.length) {
+      return { ok: false as const, error: 'order_not_found' as const };
+    }
 
-  const expectedCents = pending.rows.reduce((sum, row) => sum + toCents(row.rmb_amount), 0);
-  if (totalAmount != null && toCents(totalAmount) !== expectedCents) {
-    return { ok: false as const, error: 'amount_mismatch' as const };
-  }
+    const expectedCents = pending.rows.reduce((sum, row) => sum + toCents(row.rmb_amount), 0);
+    if (totalAmount != null && toCents(totalAmount) !== expectedCents) {
+      return { ok: false as const, error: 'amount_mismatch' as const };
+    }
 
-  const alreadyPaid = pending.rows.every((row) => row.status === 'completed');
-  if (alreadyPaid) {
-    return { ok: true as const, alreadyPaid: true, orderIds: pending.rows.map((row) => row.id) };
-  }
+    const actionable = pending.rows.filter((row) => row.status === 'pending' || row.status === 'cancelled');
+    if (!actionable.length) {
+      if (pending.rows.every((row) => row.status === 'completed')) {
+        return { ok: true as const, alreadyPaid: true, orderIds: pending.rows.map((row) => row.id) };
+      }
+      return { ok: false as const, error: 'order_not_found' as const };
+    }
 
-  await query(
-    `UPDATE shop_orders
-     SET status = 'completed',
-         alipay_trade_no = COALESCE($2, alipay_trade_no),
-         updated_at = NOW()
-     WHERE out_trade_no = $1 AND status = 'pending'`,
-    [outTradeNo, alipayTradeNo ?? null],
-  );
+    for (const row of actionable) {
+      if (row.status === 'cancelled' && stockWasReserved(row.product_snapshot_json)) {
+        await q(
+          `UPDATE shop_products
+           SET stock = CASE WHEN stock IS NULL THEN NULL ELSE stock - $2 END,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [row.product_id, row.quantity],
+        );
+      }
+      await q(
+        `UPDATE shop_orders
+         SET status = 'completed',
+             alipay_trade_no = COALESCE($2, alipay_trade_no),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [row.id, alipayTradeNo ?? null],
+      );
+      await writeOrderEvent({
+        orderId: row.id,
+        eventType: 'paid',
+        beforeStatus: row.status,
+        afterStatus: 'completed',
+        metadata: { outTradeNo, alipayTradeNo },
+      }, q);
+    }
 
-  for (const row of pending.rows) {
-    if (row.status === 'completed') continue;
-    await writeOrderEvent({
-      orderId: row.id,
-      eventType: 'paid',
-      beforeStatus: row.status,
-      afterStatus: 'completed',
-      metadata: { outTradeNo, alipayTradeNo },
-    });
-  }
-
-  return { ok: true as const, alreadyPaid: false, orderIds: pending.rows.map((row) => row.id) };
+    return { ok: true as const, alreadyPaid: false, orderIds: pending.rows.map((row) => row.id) };
+  });
 }
 
 export async function handleAlipayNotify(payload: Record<string, string>) {
   if (!isAlipayConfigured(config.alipay)) {
     return { ok: false as const, error: 'alipay_not_configured' as const };
   }
-  if (!verifyAlipayNotify(payload, config.alipay.alipayPublicKey)) {
+  if (!verifyAlipayNotify(payload, config.alipay.alipayPublicKey, config.alipay.appId)) {
     return { ok: false as const, error: 'bad_sign' as const };
   }
   if (!isPaidTradeStatus(payload.trade_status)) {
@@ -594,36 +745,61 @@ export async function getAlipayPayment(userId: string, outTradeNo: string) {
   );
   if (!rows.rows.length) return null;
   const completed = rows.rows.every((row) => row.status === 'completed');
+  const closed = rows.rows.every((row) => row.status === 'cancelled' || row.status === 'refunded');
   return {
     outTradeNo,
-    status: completed ? 'completed' : 'pending',
+    status: completed ? 'completed' : closed ? 'cancelled' : 'pending',
     orderIds: rows.rows.map((row) => row.id),
     totalAmount: formatRmbAmount(rows.rows.reduce((sum, row) => sum + Number(row.rmb_amount), 0)),
   };
 }
 
-export async function listUserOrders(userId: string, limit = 20) {
+function snapshotName(raw: unknown, fallback: string): string {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const name = (raw as { name?: unknown }).name;
+  return typeof name === 'string' && name.trim() ? name.trim() : fallback;
+}
+
+function formatAddressText(snapshot: ShippingAddressSnapshot | null): string {
+  if (!snapshot) return '';
+  return [snapshot.receiverName, snapshot.phone, snapshot.region, snapshot.detail].filter(Boolean).join(' ');
+}
+
+function isoTime(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+export async function listUserOrders(userId: string, limit = 50) {
   const row = await query<{
     id: string;
     product_id: string;
     payment_method: string;
+    quantity: number;
     energy_spent: number | null;
     rmb_amount: string | null;
     status: string;
-    created_at: Date;
+    created_at: Date | string;
+    product_snapshot_json: unknown;
+    address_snapshot_json: unknown;
+    out_trade_no: string | null;
   }>(
-    `SELECT id, product_id, payment_method, energy_spent, rmb_amount, status, created_at
+    `SELECT id, product_id, payment_method, quantity, energy_spent, rmb_amount::text AS rmb_amount,
+            status, created_at, product_snapshot_json, address_snapshot_json, out_trade_no
      FROM shop_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
     [userId, limit],
   );
   return row.rows.map((r) => ({
     id: r.id,
     productId: r.product_id,
+    productName: snapshotName(r.product_snapshot_json, r.product_id),
+    quantity: r.quantity ?? 1,
     paymentMethod: r.payment_method,
     energySpent: r.energy_spent,
-    rmbAmount: r.rmb_amount ? Number(r.rmb_amount) : null,
+    rmbAmount: r.rmb_amount != null ? Number(r.rmb_amount) : null,
     status: r.status,
-    createdAt: r.created_at.toISOString(),
+    addressText: formatAddressText(parseAddressSnapshot(r.address_snapshot_json)),
+    outTradeNo: r.out_trade_no,
+    createdAt: isoTime(r.created_at),
   }));
 }
 
@@ -770,6 +946,23 @@ export async function getOrderDetailForAdmin(orderId: string) {
   };
 }
 
+interface RefundOrderRow {
+  id: string;
+  user_id: string;
+  status: OrderStatus;
+  payment_method: string;
+  energy_spent: number | null;
+  rmb_amount: string | null;
+  quantity: number;
+  product_id: string;
+  product_snapshot_json: unknown;
+  out_trade_no: string | null;
+}
+
+const REFUND_ORDER_SQL = `SELECT id, user_id, status, payment_method, energy_spent,
+            rmb_amount::text AS rmb_amount, quantity, product_id, product_snapshot_json, out_trade_no
+     FROM shop_orders`;
+
 export async function updateOrderStatusForAdmin(params: {
   orderId: string;
   status: OrderStatus;
@@ -778,23 +971,73 @@ export async function updateOrderStatusForAdmin(params: {
 }) {
   const before = await getOrderDetailForAdmin(params.orderId);
   if (!before) return null;
-  const updated = await query<AdminOrderRow>(
-    `UPDATE shop_orders
-     SET status = $2, updated_at = NOW()
-     WHERE id = $1
-     RETURNING id, user_id, NULL::text AS username, NULL::text AS nickname, NULL::text AS phone,
-               product_id, NULL::text AS product_name, payment_method, quantity,
-               energy_spent, rmb_amount, status, created_at, updated_at`,
-    [params.orderId, params.status],
-  );
-  await writeOrderEvent({
-    orderId: params.orderId,
-    eventType: 'status_changed',
-    beforeStatus: before.status,
-    afterStatus: params.status,
-    note: params.note,
-    actorType: 'admin',
-    actorId: params.adminUserId,
-  });
-  return { before, after: mapAdminOrder(updated.rows[0]!) };
+  const preview = await query<RefundOrderRow>(`${REFUND_ORDER_SQL} WHERE id = $1`, [params.orderId]);
+  const current = preview.rows[0];
+  if (!current) return null;
+  if (current.status === params.status) return { before, after: before };
+
+  const closing = params.status === 'refunded' || params.status === 'cancelled';
+  const shouldRefund = current.status === 'completed' && closing;
+
+  if (shouldRefund && current.payment_method === 'alipay' && Number(current.rmb_amount ?? 0) > 0) {
+    if (!current.out_trade_no || !isAlipayConfigured(config.alipay)) {
+      return { error: 'refund_failed' as const, message: '支付宝退款未完成，订单状态未改' };
+    }
+    const refunded = await refundAlipayTrade(config.alipay, {
+      outTradeNo: current.out_trade_no,
+      refundAmount: formatRmbAmount(Number(current.rmb_amount)),
+      outRequestNo: `r${params.orderId.replace(/-/g, '')}`,
+      reason: (params.note || '订单退款').slice(0, 80),
+    });
+    if (!refunded.ok) return { error: 'refund_failed' as const, message: refunded.message };
+  }
+
+  if (shouldRefund && current.payment_method === 'energy' && Number(current.energy_spent ?? 0) > 0) {
+    await ensureEnergyAccount(current.user_id);
+  }
+
+  try {
+    await withTransaction(async (q) => {
+      const locked = await q<RefundOrderRow>(`${REFUND_ORDER_SQL} WHERE id = $1 FOR UPDATE`, [params.orderId]);
+      const row = locked.rows[0];
+      if (!row) throw new ShopFlowError('refund_failed', '订单不存在');
+      if (row.status === params.status) return;
+      const lockClosing = params.status === 'refunded' || params.status === 'cancelled';
+      const lockRefund = row.status === 'completed' && lockClosing;
+      const lockRelease = row.status === 'pending' && lockClosing;
+      if (lockRefund && row.payment_method === 'energy' && Number(row.energy_spent ?? 0) > 0) {
+        const changed = await changeEnergyBalance(q, {
+          userId: row.user_id,
+          amount: Number(row.energy_spent),
+          type: 'refund',
+          description: `订单退款 ${row.id}`,
+          sourceId: `shop:refund:${row.id}`,
+        });
+        if (!changed.ok) throw new ShopFlowError('refund_failed', '能量退回失败，订单状态未改');
+      }
+      if (lockRefund || lockRelease) await restoreReservedStock(q, row);
+      await q(
+        `UPDATE shop_orders SET status = $2, updated_at = NOW() WHERE id = $1`,
+        [params.orderId, params.status],
+      );
+      await writeOrderEvent({
+        orderId: params.orderId,
+        eventType: 'status_changed',
+        beforeStatus: row.status,
+        afterStatus: params.status,
+        note: params.note,
+        actorType: 'admin',
+        actorId: params.adminUserId,
+      }, q);
+    });
+  } catch (err) {
+    if (err instanceof ShopFlowError) {
+      return { error: 'refund_failed' as const, message: err.messageText || '退款未完成，订单状态未改' };
+    }
+    throw err;
+  }
+
+  const after = await getOrderDetailForAdmin(params.orderId);
+  if (!after) return null;
+  return { before, after };
 }

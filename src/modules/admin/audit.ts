@@ -1,4 +1,4 @@
-import { query } from '../../db/client.js';
+import { query, type SqlQuery } from '../../db/client.js';
 
 export async function writeAdminAuditLog(params: {
   adminUserId: string | null;
@@ -8,8 +8,8 @@ export async function writeAdminAuditLog(params: {
   before?: unknown;
   after?: unknown;
   ip?: string;
-}): Promise<void> {
-  await query(
+}, run: SqlQuery = query): Promise<void> {
+  await run(
     `INSERT INTO admin_audit_logs
       (admin_user_id, action, resource_type, resource_id, before_json, after_json, ip)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,

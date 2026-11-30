@@ -102,6 +102,10 @@ export const MIGRATION_STATEMENTS = [
 )`,
   `CREATE INDEX IF NOT EXISTS idx_sync_changelog_owner_time
   ON sync_changelog (owner_type, owner_id, created_at)`,
+  `DELETE FROM data_blobs AS b USING guest_sessions AS g
+   WHERE b.owner_type = 'guest' AND b.owner_id = g.id
+     AND g.merged_to_user_id IS NOT NULL
+     AND b.domain IN ('user_memory', 'user_facts', 'chat_messages', 'consult_summaries', 'privacy_consent')`,
   `UPDATE data_blobs
    SET data = (data - 'voice' - 'chatSpeed' - 'bedtimeSpeed' - 'nativeRate' - 'nativePitch')
      || jsonb_build_object(

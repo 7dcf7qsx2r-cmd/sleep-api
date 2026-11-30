@@ -506,6 +506,23 @@ socialRoutes.post('/uploads/images', async (c) => {
   return c.json(saved);
 });
 
+const feedImageReference = z.string().max(2_048).refine((value) => {
+  if (/[\s\\]/.test(value)) return false;
+  if (value.startsWith('/uploads/')) {
+    const segments = value.split('?')[0].slice('/uploads/'.length).split('/');
+    return segments.every((segment) => segment
+      && !/^(?:\.|%2e){1,2}$/i.test(segment)
+      && !/%2f|%5c|#/i.test(segment));
+  }
+  if (!value.startsWith('https://')) return false;
+  try {
+    const url = new URL(value);
+    return Boolean(url.hostname && !url.username && !url.password);
+  } catch {
+    return false;
+  }
+}, 'invalid_public_image');
+
 socialRoutes.use('/feed/*', requireAuth);
 
 socialRoutes.post(
@@ -517,7 +534,9 @@ socialRoutes.post(
       content: z.record(z.unknown()).refine(
         (value) => JSON.stringify(value).length <= 20_000,
         'content_too_large',
-      ),
+      ).refine((value) => value.images === undefined
+        || z.array(feedImageReference).max(9).safeParse(value.images).success,
+      { path: ['images'], message: 'invalid_feed_images' }),
     }),
   ),
   async (c) => {

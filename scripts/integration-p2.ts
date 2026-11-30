@@ -44,7 +44,10 @@ async function main() {
     headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ productId: 'p4', paymentMethod: 'sandbox_wechat' }),
   });
-  console.log('POST /shop/purchase sandbox', purchase.status);
+  console.log('POST /shop/purchase sandbox rejected', purchase.status);
+  if (purchase.status !== 400) {
+    throw new Error(`sandbox_wechat should be rejected, got ${purchase.status}`);
+  }
 
   const account = await fetch(`${base}/energy/account`, { headers: auth });
   const acc = await account.json();

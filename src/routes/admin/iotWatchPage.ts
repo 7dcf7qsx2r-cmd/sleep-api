@@ -82,8 +82,6 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
     .card label { display: block; margin: 10px 0 6px; color: var(--muted); }
     .card input { width: 100%; }
     .card button { width: 100%; margin-top: 14px; }
-    .remember { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--muted); }
-    .remember input { width: auto; }
   </style>
 </head>
 <body>
@@ -109,7 +107,7 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
       <div class="row" style="margin-top:8px">
         <input id="q" placeholder="搜设备 SN / 手机号 / 微信号 / 昵称" />
         <button id="search">搜索</button>
-        <button id="unbind" class="danger">解除绑定</button>
+        <button id="unbind">查看设备详情</button>
       </div>
       <div id="hits" class="hits"></div>
       <div id="chips" class="chips"></div>
@@ -126,7 +124,6 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
       <input id="user" autocomplete="username" />
       <label>密码</label>
       <input id="pass" type="password" autocomplete="current-password" />
-      <label class="remember"><input id="remember" type="checkbox" checked /> 记住账号密码</label>
       <button class="primary" type="submit">进入监听</button>
       <p id="loginErr" class="err"></p>
     </form>
@@ -135,7 +132,7 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
     const API_BASE = location.hostname === 'api.xmianai.com' || location.hostname === 'localhost' || location.hostname === '127.0.0.1'
       ? '' : 'https://api.xmianai.com';
     const TOKEN_KEY = 'sleep_admin_token';
-    const CRED_KEY = 'iot_watch_cred';
+    localStorage.removeItem('iot_watch_cred');
     const logEl = document.getElementById('log');
     const statusEl = document.getElementById('status');
     const sleepEl = document.getElementById('sleep');
@@ -249,20 +246,13 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
       return bits.length ? '绑定：' + bits.join(' · ') : '已绑定';
     }
 
-    async function unbindSn(sn, account) {
+    async function unbindSn(sn) {
       const id = String(sn || '').trim().toUpperCase();
       if (!id) {
-        setMeta('先填写要解绑的设备 SN');
+        setMeta('先填写设备 SN');
         return;
       }
-      const who = account ? ('\\n' + account) : '';
-      if (!window.confirm('解除 ' + id + ' 与账号的绑定？' + who + '\\n历史报文保留，这台设备可以重新绑定。')) return;
-      const data = await api('/admin/iot-watch/unbind', {
-        method: 'POST',
-        body: JSON.stringify({ sn: id }),
-      });
-      setMeta(id + ' 已解绑 ' + data.removed + ' 条');
-      searchDevices().catch(function () {});
+      location.assign('https://admin.xmianai.com/mqtt/devices/' + encodeURIComponent(id));
     }
 
     function renderHits(items) {
@@ -285,10 +275,10 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
           const act = document.createElement('button');
           act.type = 'button';
           act.className = 'danger';
-          act.textContent = '解绑';
+          act.textContent = '查看绑定';
           act.onclick = function (ev) {
             ev.stopPropagation();
-            unbindSn(d.sn, accountLine(d)).catch(function (e) { setMeta(e.message || String(e)); });
+            unbindSn(d.sn).catch(function (e) { setMeta(e.message || String(e)); });
           };
           b.appendChild(act);
         }
@@ -306,32 +296,6 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
       renderHits(data.items || []);
     }
 
-    function loadCred() {
-      try {
-        const raw = localStorage.getItem(CRED_KEY);
-        if (!raw) {
-          document.getElementById('user').value = 'admin';
-          return false;
-        }
-        const c = JSON.parse(raw);
-        document.getElementById('user').value = c.username || 'admin';
-        document.getElementById('pass').value = c.password || '';
-        document.getElementById('remember').checked = true;
-        return Boolean(c.username && c.password);
-      } catch (e) {
-        document.getElementById('user').value = 'admin';
-        return false;
-      }
-    }
-
-    function saveCred(username, password) {
-      if (document.getElementById('remember').checked) {
-        localStorage.setItem(CRED_KEY, JSON.stringify({ username: username, password: password }));
-      } else {
-        localStorage.removeItem(CRED_KEY);
-      }
-    }
-
     async function loginWith(username, password) {
       const data = await api('/admin/auth/login', {
         method: 'POST',
@@ -339,8 +303,8 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
       });
       token = data.token;
       localStorage.setItem(TOKEN_KEY, token);
-      saveCred(username, password);
-      await boot(true);
+      document.getElementById('pass').value = '';
+      await boot();
     }
 
     async function loadDevices() {
@@ -349,7 +313,7 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
       (data.devices || []).forEach(function (d) {
         const b = document.createElement('button');
         b.className = 'chip' + (d.sn === snEl.value ? ' on' : '');
-        b.innerHTML = '<span class="dot' + (d.online ? ' live' : '') + '"></span>' + d.label + ' ' + d.sn;
+        b.innerHTML = '<span class="dot' + (d.online ? ' live' : '') + '"></span>' + esc(d.label) + ' ' + esc(d.sn);
         b.onclick = function () {
           snEl.value = d.sn;
           startWatch();
@@ -391,23 +355,14 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
       loadDevices().catch(function () {});
     }
 
-    async function boot(skipAuto) {
+    async function boot() {
       try {
         const me = await api('/admin/auth/me');
         document.getElementById('who').textContent = (me.admin && (me.admin.displayName || me.admin.username)) || '';
         loginEl.classList.add('hidden');
-        await loadDevices();
-        if (!snEl.value) snEl.value = '68EE8F4740BC';
+        await loadDevices().catch(function (e) { setMeta(e.message || String(e)); });
       } catch (e) {
         loginEl.classList.remove('hidden');
-        const hasCred = loadCred();
-        if (!skipAuto && hasCred) {
-          try {
-            await loginWith(document.getElementById('user').value, document.getElementById('pass').value);
-          } catch (err) {
-            loginErr.textContent = err.message || '自动登录失败，请手动登录';
-          }
-        }
       }
     }
 
@@ -434,11 +389,10 @@ export const IOT_WATCH_HTML = `<!DOCTYPE html>
     document.getElementById('clear').onclick = function () { logEl.textContent = ''; };
     document.getElementById('search').onclick = function () { searchDevices().catch(function (e) { setMeta(e.message || String(e)); }); };
     document.getElementById('unbind').onclick = function () {
-      unbindSn(snEl.value || qEl.value, '').catch(function (e) { setMeta(e.message || String(e)); });
+      unbindSn(snEl.value || qEl.value).catch(function (e) { setMeta(e.message || String(e)); });
     };
     qEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') searchDevices().catch(function (err) { setMeta(err.message || String(err)); }); });
     snEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') startWatch(); });
-    loadCred();
     boot();
   </script>
 </body>
