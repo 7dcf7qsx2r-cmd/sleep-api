@@ -30,6 +30,8 @@ build:
 # ========== 部署阶段（SSH 直连） ==========
 deploy:
   stage: deploy
+  # Production runs on GitHub Actions. Keep this legacy staging deployment manual.
+  when: manual
   image: alpine:latest
   before_script:
     - apk add --no-cache openssh-client curl
