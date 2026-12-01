@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { randomUUID } from 'node:crypto';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
@@ -18,6 +19,10 @@ import {
 import { ownerFromAuth } from '../lib/owner.js';
 import { loadSleepNights } from '../services/sleepNights.js';
 import { generateHomeDailyInsight } from '../services/homeInsight.js';
+import {
+  companionSemanticInputSchema,
+  planCompanionSemantics,
+} from '../services/companionSemanticPlan.js';
 import { config } from '../config.js';
 import { acquireConcurrency } from '../services/concurrency.js';
 import { SttInputError, validateSttAudio } from '../lib/sttInputValidation.js';
@@ -443,6 +448,50 @@ aiRoutes.post(
       isFallback: result.isFallback,
       latencyMs: result.latencyMs,
     });
+  },
+);
+
+aiRoutes.post(
+  '/companion-semantic-plan',
+  async (c, next) => {
+    if (c.get('auth').type !== 'user') {
+      return c.json({ kind: 'disabled', reason: 'guest' }, 200, { 'Cache-Control': 'no-store' });
+    }
+    if (config.companionSemanticPlanMode === 'off') {
+      return c.json({ kind: 'disabled', reason: 'off' }, 200, { 'Cache-Control': 'no-store' });
+    }
+    await next();
+  },
+  bodyLimit({ maxSize: 80 * 1024 }),
+  zValidator('json', companionSemanticInputSchema, (result, c) => {
+    if (!result.success) return c.json({ error: 'invalid_semantic_request' }, 400, { 'Cache-Control': 'no-store' });
+  }),
+  async (c) => {
+    const mode = config.companionSemanticPlanMode;
+    const auth = c.get('auth');
+
+    const startedAt = Date.now();
+    const result = await planCompanionSemantics(c.req.valid('json'), mode, async () => {
+      const rate = await consumeFixedWindow({
+        action: 'companion_semantic_plan',
+        key: `${auth.type}:${auth.sub}`,
+        limit: 24,
+        windowMs: 60_000,
+      });
+      return rate.allowed;
+    });
+
+    if (mode !== 'off') {
+      console.info(JSON.stringify({
+        event: 'companion_semantic_plan',
+        ontologyVersion: result.kind === 'plan' ? result.ontologyVersion : undefined,
+        mode,
+        outcome: result.kind,
+        reason: result.kind === 'plan' ? undefined : result.reason,
+        latencyMs: Date.now() - startedAt,
+      }));
+    }
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
   },
 );
 

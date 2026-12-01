@@ -12,6 +12,7 @@ import { adminVoiceMetricsRoutes } from './voiceMetrics.js';
 import { adminIotWatchRoutes } from './iotWatch.js';
 import { adminIotMonitorRoutes } from './iotMonitor.js';
 import { adminCbtiRoutes } from './cbti.js';
+import { adminOntologyRoutes } from './ontology.js';
 
 export const adminRoutes = new Hono();
 
@@ -29,4 +30,5 @@ adminRoutes.route('/uploads', adminUploadRoutes);
 adminRoutes.route('/sleep-intervention', adminSleepInterventionRoutes);
 adminRoutes.route('/voice-metrics', adminVoiceMetricsRoutes);
 adminRoutes.route('/cbti', adminCbtiRoutes);
+adminRoutes.route('/ontology', adminOntologyRoutes);
 adminRoutes.route('/', adminSettingsRoutes);
