@@ -396,6 +396,8 @@ const COMPANION_STYLE_ROUTE_SYSTEM = `你是小眠 Tab 的「对话意图与风�
 7. 消息里带【进行中的专业咨询】时：本轮在回答【小眠上一问】→ consult，continuation=true；闲聊、倾诉、离开话题 → chat；问一般原理 → explain。不要因为上轮是 consult 就默认 consult。
 8. 【健康摘要】只辅助风险判断，不替代本轮请求动作。
 9. 问卷偏好只在低置信模糊输入时作弱先验。
+10. 结合语义核对紧急信号的主语、发生时间与否定范围。用户正在阅读术语、引用小说或明确否认当前症状时，按这一句的诉求分类。同句明确描述正在发生的严重情况时，置于其他请求之前。
+11. 通用科普、虚构和生活问答保持原意。提到睡眠、药物或健康词本身不足以判断用户请求个人评估。
 
 输出纯 JSON，不要 markdown，不要解释：
 {"style":"chat|explain|consult","intent":"companionship|education|assessment|unknown","risk":"none|personal_health|urgent","confidence":0.86,"continuation":false,"reason":"30字内中文依据","redFlag":false}
@@ -439,7 +441,7 @@ aiRoutes.post(
       ],
       temperature: 0.2,
       maxTokens: 180,
-      timeoutMs: 12_000,
+      timeoutMs: 3_000,
       fallback: '{"style":"chat","intent":"unknown","risk":"none","confidence":0,"continuation":false,"reason":"路由服务降级，由客户端规则接管","redFlag":false}',
     });
 
