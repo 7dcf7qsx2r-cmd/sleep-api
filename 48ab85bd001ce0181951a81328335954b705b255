@@ -1,0 +1,63 @@
+scripts/integration-p2.ts
+  e206bec1d0f02687 47-50
+src/services/memorySync.ts
+  0a716f8840af18bc 1-152
+src/services/energyLedger.ts
+  e206bec1d0f02687 1,168-225
+tests/memory-sync.test.ts
+  0a716f8840af18bc 98-113
+src/routes/admin/orders.ts
+  e206bec1d0f02687 84
+src/services/dataBlob.ts
+  0a716f8840af18bc 1-2,38-39,105,107-114,123,135,139-167,205-236,238
+src/routes/shop.ts
+  e206bec1d0f02687 6,39-41,46-54,62,64,67,72-80,91,108-122
+.github/workflows/deploy-production.yml
+  0a716f8840af18bc 24,35-43,85,91-94
+tests/shop-checkout.test.ts
+  e206bec1d0f02687 1-250
+src/routes/auth.ts
+  0a716f8840af18bc 373,386-389
+src/routes/admin/iotWatchPage.ts
+  0a716f8840af18bc 135,249,252,255,278,281,306-307,316,358,363
+src/services/shop.ts
+  e206bec1d0f02687 2,7,11,15-16,136,145,149-196,206-207,358,361-363,365-378,380-392,394-432,434-448,450,452-453,476-477,481-495,497-504,506-543,545-547,550-567,570-573,575-577,580-589,592-630,632-650,652-655,657-693,700,748,751,757-772,777,781-784,786-787,794-795,798,800-802,949-965,974-1042
+src/routes/sync.ts
+  0a716f8840af18bc 9-10,12,16,21-38,43,73,105-109
+src/lib/alipay.ts
+  e206bec1d0f02687 100-104,108-110,158-205
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.6",
+  "base_commit_sha": "48ab85bd001ce0181951a81328335954b705b255",
+  "prompts": {
+    "0a716f8840af18bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-23T18-04-58-01a1d39f-ea4c-7b52-ab74-41d78e062092_01a207dd-af08-76f0-8a9c-771110acd80d",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 325,
+      "total_deletions": 123,
+      "accepted_lines": 295,
+      "overriden_lines": 0
+    },
+    "e206bec1d0f02687": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "399e239c-6865-409b-8b68-c76142fc82ca",
+        "model": "grok-4.7"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 886,
+      "total_deletions": 259,
+      "accepted_lines": 876,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.gz.cvte.cn/cas/ddc2b59cebdeb0790afec206e67788f7b67f924d74046751aeebcc86c621983c"
+    }
+  }
+}

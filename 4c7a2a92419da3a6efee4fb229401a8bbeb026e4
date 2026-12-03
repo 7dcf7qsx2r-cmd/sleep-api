@@ -1,0 +1,23 @@
+.gitee-ci.yml
+  0a716f8840af18bc 33-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.6",
+  "base_commit_sha": "4c7a2a92419da3a6efee4fb229401a8bbeb026e4",
+  "prompts": {
+    "0a716f8840af18bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-23T18-04-58-01a1d39f-ea4c-7b52-ab74-41d78e062092_01a207dd-af08-76f0-8a9c-771110acd80d",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 2,
+      "total_deletions": 0,
+      "accepted_lines": 2,
+      "overriden_lines": 0
+    }
+  }
+}

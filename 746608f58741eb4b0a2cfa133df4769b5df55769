@@ -1,0 +1,73 @@
+src/services/iot.ts
+  520c914a40e08ad6 113-151
+tests/cbti-settlement-cycle.test.ts
+  1bf7f0300f8ba131 1-138
+src/services/cbti/wakeSchedules.ts
+  520c914a40e08ad6 4-362
+src/services/dataBlob.ts
+  520c914a40e08ad6 104-122,124-126
+src/services/cbti/plans.ts
+  34ab9d09c2a8c987 206
+src/routes/cbti.ts
+  1bf7f0300f8ba131 119-123,135-136,159-170,174-175,186,190,212-213,219
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.4",
+  "base_commit_sha": "746608f58741eb4b0a2cfa133df4769b5df55769",
+  "prompts": {
+    "1bf7f0300f8ba131": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-17T14-45-14-01a1e840-a8fb-7222-b476-2ecb71c0483b",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 144,
+      "total_deletions": 3,
+      "accepted_lines": 142,
+      "overriden_lines": 5
+    },
+    "34ab9d09c2a8c987": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "9fc00ebb-367e-4f45-815b-3614dd1a1f66",
+        "model": "grok-4.7"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 1,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.gz.cvte.cn/cas/1eea9b005c8db08d1e20a721a1630b4075e70b38ac7875c8aec295c9fa130a7a"
+    },
+    "520c914a40e08ad6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-13T14-37-15-01a1d39f-ea4c-7b52-ab74-41d78e062092",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 91,
+      "total_deletions": 173,
+      "accepted_lines": 91,
+      "overriden_lines": 0
+    },
+    "808d6af24df86232": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-13T14-11-10-01a1d388-0852-7010-bc53-57b1f46e5cec",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 1,
+      "total_deletions": 1,
+      "accepted_lines": 0,
+      "overriden_lines": 0
+    }
+  }
+}
