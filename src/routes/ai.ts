@@ -1,5 +1,9 @@
-import { Hono } from 'hono';
-import { randomUUID } from 'node:crypto';
+import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { createHmac, randomUUID } from 'node:crypto';
+import { streamSSE } from 'hono/streaming';
+import { MIMO_PCM_RATE, MimoStreamError, streamMimoSpeech } from '../lib/mimoTtsStream.js';
+import { ASR_CONSENT_REVISION, canStreamTts, realtimeAsrFor, trackVoiceStream } from '../services/voiceStreamControl.js';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { requireAuth, type AuthVariables } from '../middleware/auth.js';
@@ -7,25 +11,30 @@ import { callDeepSeek } from '../lib/deepseek.js';
 import { generateSiliconFlowImage } from '../lib/siliconflowImage.js';
 import { persistRemoteImage } from '../lib/saveUploadedImage.js';
 import { parseChatToolCalls } from '../lib/chatToolCalls.js';
-import { synthesizeSiliconFlowSpeech } from '../lib/siliconflowTts.js';
+import { synthesizeTts } from '../services/ttsSynthesis.js';
 import { transcribeSiliconFlowAudio } from '../lib/siliconflowStt.js';
 import {
-  checkAndConsume,
   checkAndIncrement,
   getQuotaSnapshot,
-  refundSttQuota,
 } from '../services/quota.js';
+import { consumeVoiceAttempt, realtimeAsrDigest, reserveVoiceQuota } from '../services/voiceQuota.js';
 import { ownerFromAuth } from '../lib/owner.js';
 import { loadSleepNights } from '../services/sleepNights.js';
 import { generateHomeDailyInsight } from '../services/homeInsight.js';
+import {
+  companionSemanticInputSchema,
+  planCompanionSemantics,
+} from '../services/companionSemanticPlan.js';
 import { config } from '../config.js';
 import { acquireConcurrency } from '../services/concurrency.js';
 import { SttInputError, validateSttAudio } from '../lib/sttInputValidation.js';
 import {
-  buildProfiledTtsRequest,
+  MAX_TTS_PROVIDER_CHARS,
+  sanitizeVendorSpeechText,
   TTS_SCENES,
   TTS_VOICE_STYLE_IDS,
 } from '../lib/ttsVoiceProfiles.js';
+import { getTtsRenderSnapshot } from '../services/ttsProviderSettings.js';
 import { recordVoiceEvent } from '../services/voiceMetrics.js';
 import { consumeFixedWindow } from '../services/rateLimit.js';
 import { canCallVoiceProvider, recordVoiceProviderResult } from '../services/providerCircuit.js';
@@ -391,6 +400,8 @@ const COMPANION_STYLE_ROUTE_SYSTEM = `你是小眠 Tab 的「对话意图与风�
 7. 消息里带【进行中的专业咨询】时：本轮在回答【小眠上一问】→ consult，continuation=true；闲聊、倾诉、离开话题 → chat；问一般原理 → explain。不要因为上轮是 consult 就默认 consult。
 8. 【健康摘要】只辅助风险判断，不替代本轮请求动作。
 9. 问卷偏好只在低置信模糊输入时作弱先验。
+10. 结合语义核对紧急信号的主语、发生时间与否定范围。用户正在阅读术语、引用小说或明确否认当前症状时，按这一句的诉求分类。同句明确描述正在发生的严重情况时，置于其他请求之前。
+11. 通用科普、虚构和生活问答保持原意。提到睡眠、药物或健康词本身不足以判断用户请求个人评估。
 
 输出纯 JSON，不要 markdown，不要解释：
 {"style":"chat|explain|consult","intent":"companionship|education|assessment|unknown","risk":"none|personal_health|urgent","confidence":0.86,"continuation":false,"reason":"30字内中文依据","redFlag":false}
@@ -434,7 +445,7 @@ aiRoutes.post(
       ],
       temperature: 0.2,
       maxTokens: 180,
-      timeoutMs: 12_000,
+      timeoutMs: 3_000,
       fallback: '{"style":"chat","intent":"unknown","risk":"none","confidence":0,"continuation":false,"reason":"路由服务降级，由客户端规则接管","redFlag":false}',
     });
 
@@ -443,6 +454,50 @@ aiRoutes.post(
       isFallback: result.isFallback,
       latencyMs: result.latencyMs,
     });
+  },
+);
+
+aiRoutes.post(
+  '/companion-semantic-plan',
+  async (c, next) => {
+    if (c.get('auth').type !== 'user') {
+      return c.json({ kind: 'disabled', reason: 'guest' }, 200, { 'Cache-Control': 'no-store' });
+    }
+    if (config.companionSemanticPlanMode === 'off') {
+      return c.json({ kind: 'disabled', reason: 'off' }, 200, { 'Cache-Control': 'no-store' });
+    }
+    await next();
+  },
+  bodyLimit({ maxSize: 80 * 1024 }),
+  zValidator('json', companionSemanticInputSchema, (result, c) => {
+    if (!result.success) return c.json({ error: 'invalid_semantic_request' }, 400, { 'Cache-Control': 'no-store' });
+  }),
+  async (c) => {
+    const mode = config.companionSemanticPlanMode;
+    const auth = c.get('auth');
+
+    const startedAt = Date.now();
+    const result = await planCompanionSemantics(c.req.valid('json'), mode, async () => {
+      const rate = await consumeFixedWindow({
+        action: 'companion_semantic_plan',
+        key: `${auth.type}:${auth.sub}`,
+        limit: 24,
+        windowMs: 60_000,
+      });
+      return rate.allowed;
+    });
+
+    if (mode !== 'off') {
+      console.info(JSON.stringify({
+        event: 'companion_semantic_plan',
+        ontologyVersion: result.kind === 'plan' ? result.ontologyVersion : undefined,
+        mode,
+        outcome: result.kind,
+        reason: result.kind === 'plan' ? undefined : result.reason,
+        latencyMs: Date.now() - startedAt,
+      }));
+    }
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
   },
 );
 
@@ -1130,392 +1185,382 @@ aiRoutes.post(
   },
 );
 
+const voiceIdentifier = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
+const voiceConfigVersion = z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/);
+const ttsInput = z.object({
+  text: z.string().trim().min(1).max(Math.min(config.voice.maxTtsChars, MAX_TTS_PROVIDER_CHARS))
+    .refine((value) => sanitizeVendorSpeechText(value).length > 0),
+  voiceStyleId: z.enum(TTS_VOICE_STYLE_IDS),
+  scene: z.enum(TTS_SCENES),
+  configVersion: voiceConfigVersion.optional(),
+  playbackId: voiceIdentifier.optional(),
+});
+
+aiRoutes.get('/voice/capabilities', async (c) => {
+  const auth = c.get('auth');
+  const [tts, asr] = await Promise.all([canStreamTts(auth), realtimeAsrFor(auth)]);
+  return c.json({ ttsStream: tts, asrRealtime: Boolean(asr), asrConsentRevision: ASR_CONSENT_REVISION }, 200, {
+    'Cache-Control': 'private, no-store',
+  });
+});
+
 aiRoutes.post(
   '/voice/events',
-  zValidator(
-    'json',
-    z.object({
-      outcome: z.enum([
-        'native_fallback',
-        'playback_success',
-        'playback_failed',
-        'playback_cancelled',
-      ]),
-      units: z.number().int().min(0).max(100_000).optional(),
-      latencyMs: z.number().int().min(0).max(10 * 60 * 1_000).optional(),
-      scene: z.enum(TTS_SCENES).optional(),
-      engine: z.enum(['neural', 'native', 'web_speech']).optional(),
-      reasonCode: z.string().trim().min(1).max(64).regex(/^[a-z0-9_]+$/).optional(),
-      requestId: z.string().trim().min(8).max(128).optional(),
-    }),
-  ),
+  bodyLimit({ maxSize: 4096, onError: (c) => c.body(null, 413) }),
+  zValidator('json', z.object({
+    outcome: z.enum([
+      'native_fallback', 'playback_success', 'playback_failed', 'playback_cancelled',
+      'playback_timed_out', 'playback_blocked', 'asr_realtime_success', 'asr_realtime_fallback', 'asr_realtime_failed',
+    ]),
+    units: z.number().int().min(0).max(100_000).optional(),
+    latencyMs: z.number().int().min(0).max(8 * 60 * 60 * 1_000).optional(),
+    firstAudioMs: z.number().int().min(0).max(10 * 60 * 1_000).optional(),
+    firstTranscriptMs: z.number().int().min(0).max(60_000).optional(),
+    scene: z.enum(TTS_SCENES).optional(),
+    engine: z.enum(['neural', 'native', 'web_speech']).optional(),
+    reasonCode: z.string().trim().min(1).max(64).regex(/^[a-z0-9_]+$/).optional(),
+    requestId: voiceIdentifier.optional(),
+    providerId: z.enum(['siliconflow', 'xiaomi', 'aliyun']).optional(),
+    configVersion: voiceConfigVersion.optional(),
+  })),
   async (c) => {
     const auth = c.get('auth');
     const event = c.req.valid('json');
     const rate = await consumeFixedWindow({
       action: 'voice_client_event',
-      key: `${auth.type}:${auth.sub}`,
+      key: auth.type + ':' + auth.sub,
       limit: auth.type === 'guest' ? 120 : 600,
       windowMs: 60 * 60 * 1_000,
     });
     if (!rate.allowed) return c.body(null, 202);
+    const asr = event.outcome.startsWith('asr_realtime_');
     await recordVoiceEvent({
-      feature: 'client_playback',
-      outcome: event.outcome,
-      subjectType: auth.type,
-      subjectId: auth.sub,
-      units: event.units,
-      latencyMs: event.latencyMs,
-      scene: event.scene,
-      engine: event.engine,
-      reasonCode: event.reasonCode,
-      requestId: event.requestId,
+      ...event, feature: asr ? 'client_asr' : 'client_playback', subjectType: auth.type, subjectId: auth.sub,
+      ...(asr ? { operationId: event.requestId } : { playbackId: event.requestId }),
     });
     return c.body(null, 202);
   },
 );
 
+type VoiceContext = Context<{ Variables: AuthVariables }>;
+
+function voiceOperation(c: VoiceContext): string | null {
+  const header = c.req.header('idempotency-key');
+  if (header === undefined) return randomUUID();
+  return voiceIdentifier.safeParse(header).success ? header : null;
+}
+
+function voicePayloadDigest(fields: string, bytes?: Uint8Array): string {
+  const digest = createHmac('sha256', config.jwtSecret).update(fields);
+  if (bytes) digest.update(bytes);
+  return digest.digest('hex');
+}
+
+async function rejectVoiceReservation(c: VoiceContext, feature: 'tts' | 'stt', reason: 'quota' | 'busy' | 'conflict' | 'attempts' | 'completed') {
+  if (reason === 'completed') return c.json({ error: 'voice_operation_completed', message: '本次录音已经完成识别' }, 409);
+  if (reason === 'conflict') return c.json({ error: 'voice_operation_conflict', message: '任务内容已变更，请重新发起' }, 409);
+  if (reason === 'busy') return c.json({ error: 'voice_busy', message: '语音任务正在处理' }, 429);
+  if (reason === 'attempts') return c.json({ error: 'voice_attempt_limited', message: '重试次数已用完，请重新发起' }, 429);
+  const auth = c.get('auth');
+  const quota = await getQuotaSnapshot(auth.type, auth.sub);
+  return c.json({ error: 'voice_quota_exceeded', message: '今日语音额度已用完', quota: quota[feature] }, 429);
+}
+
+function voiceFailure(c: VoiceContext, code?: string) {
+  switch (code) {
+    case 'no_speech': return c.json({ error: 'no_speech', message: '没听清，请按住再说一次' }, 422);
+    case 'attempt_budget': return c.json({ error: 'voice_attempt_limited', message: '语音请求较多，请稍后重试' }, 429);
+    case 'timeout': return c.json({ error: 'voice_timeout', message: '语音处理超时，请重试' }, 504);
+    case 'cancelled': return c.json({ error: 'request_cancelled', message: '语音任务已取消' }, 408);
+    case 'provider_quota': return c.json({ error: 'voice_provider_quota', message: '云端语音额度暂不可用' }, 503);
+    case 'provider_auth':
+    case 'not_configured': return c.json({ error: 'voice_provider_auth', message: '云端语音配置异常' }, 503);
+    default: return c.json({ error: 'voice_provider_unavailable', message: '云端语音暂不可用' }, 503);
+  }
+}
+
+function voiceRequestMeta(c: VoiceContext, operationId: string) {
+  const auth = c.get('auth');
+  const requestId = c.req.header('x-request-id')?.slice(0, 128) || randomUUID();
+  c.header('X-Request-Id', requestId);
+  return { subjectType: auth.type, subjectId: auth.sub, requestId, operationId, engine: 'neural' as const };
+}
+
+function speechDigest(body: z.infer<typeof ttsInput>, version: string) {
+  return voicePayloadDigest(JSON.stringify([body.text, body.scene, body.voiceStyleId, version, body.playbackId]));
+}
+
+aiRoutes.post(
+  '/tts/stream',
+  bodyLimit({ maxSize: 32 * 1024, onError: (c) => c.body(null, 413) }),
+  zValidator('json', ttsInput.extend({ scene: z.literal('chat'), configVersion: voiceConfigVersion, playbackId: voiceIdentifier })),
+  async (c) => {
+    const body = c.req.valid('json');
+    const operationId = voiceOperation(c);
+    if (!operationId || !c.req.header('idempotency-key')) return c.json({ error: 'invalid_voice_request' }, 400);
+    if (!await canStreamTts(c.get('auth'))) return c.json({ error: 'voice_stream_disabled' }, 403);
+    const snapshot = await getTtsRenderSnapshot(body.configVersion);
+    if (!snapshot || snapshot.provider !== 'xiaomi' || !snapshot.configured) return voiceFailure(c, 'not_configured');
+    const circuit = `tts:stream:${snapshot.circuitKey}` as const;
+    if (!canCallVoiceProvider(circuit, true)) return voiceFailure(c);
+    const meta = {
+      ...voiceRequestMeta(c, operationId), feature: 'tts' as const, providerId: snapshot.provider,
+      providerModel: snapshot.model, configVersion: snapshot.promptVersion, scene: body.scene,
+      playbackId: body.playbackId, units: body.text.length,
+    };
+    const lease = acquireConcurrency('tts', meta.subjectType + ':' + meta.subjectId, {
+      global: config.voice.ttsConcurrency, perSubject: config.voice.ttsConcurrencyPerSubject,
+    });
+    if (!lease) return c.json({ error: 'voice_busy' }, 429);
+    const reservation = await reserveVoiceQuota({ ...meta, payloadHash: speechDigest(body, snapshot.promptVersion) })
+      .catch((error: unknown) => { lease.release(); throw error; });
+    if (!reservation.ok) { lease.release(); return rejectVoiceReservation(c, 'tts', reservation.reason); }
+    const startedAt = Date.now();
+    c.header('Cache-Control', 'private, no-store, no-transform');
+    c.header('X-Accel-Buffering', 'no');
+    return streamSSE(c, async (stream) => {
+      let success = false;
+      let attempted = false;
+      let firstAudioMs: number | undefined;
+      let outcome = 'provider_unavailable';
+      const controller = new AbortController();
+      const signal = AbortSignal.any([c.req.raw.signal, controller.signal]);
+      stream.onAbort(() => controller.abort());
+      const untrack = trackVoiceStream('tts', controller);
+      let sequence = 0;
+      try {
+        signal.throwIfAborted();
+        const budget = await consumeVoiceAttempt(meta);
+        signal.throwIfAborted();
+        if (!budget.allowed) throw new MimoStreamError('provider_quota');
+        const style = snapshot.voiceMap[body.voiceStyleId];
+        await stream.writeSSE({ event: 'start', data: JSON.stringify({
+          provider: snapshot.provider, model: snapshot.model, configVersion: snapshot.promptVersion,
+          sampleRate: MIMO_PCM_RATE, channels: 1, format: 'pcm16le',
+        }) });
+        attempted = true;
+        for await (const audio of streamMimoSpeech({
+          apiKey: snapshot.xiaomiApiKey, text: body.text, voice: style.voice, style: style.chat, signal,
+        })) {
+          firstAudioMs ??= Date.now() - startedAt;
+          await stream.writeSSE({ event: 'audio', data: JSON.stringify({ sequence: sequence++, audio: audio.toString('base64') }) });
+        }
+        success = await reservation.settle(true);
+        outcome = success ? 'success' : 'timeout';
+        lease.release();
+        await stream.writeSSE({ event: success ? 'end' : 'error', data: JSON.stringify({ outcome, sequence }) });
+      } catch (err) {
+        outcome = signal.aborted ? 'cancelled' : err instanceof MimoStreamError ? err.code : 'provider_unavailable';
+        // 约束 #8：先释放旧预留和会话，再让同分片的 MP3 回退发起请求。
+        if (!success) await reservation.settle(false).catch(() => undefined);
+        lease.release();
+        if (!signal.aborted && !success) {
+          await stream.writeSSE({ event: 'error', data: JSON.stringify({ outcome, sequence }) }).catch(() => undefined);
+        }
+      } finally {
+        if (!success) await reservation.settle(false).catch(() => undefined);
+        lease.release();
+        untrack();
+        if (attempted && outcome !== 'cancelled') recordVoiceProviderResult(circuit, success);
+        const metric = { ...meta, outcome, firstAudioMs, latencyMs: Date.now() - startedAt, reasonCode: 'mimo_pcm_stream' };
+        await Promise.all([recordVoiceEvent(metric), attempted && recordVoiceEvent({ ...metric, providerAttempt: true })]);
+      }
+    });
+  },
+);
+
 aiRoutes.post(
   '/tts/speech',
-  zValidator(
-    'json',
-    z.object({
-      text: z.string().trim().min(1).max(config.voice.maxTtsChars),
-      voiceStyleId: z.enum(TTS_VOICE_STYLE_IDS),
-      scene: z.enum(TTS_SCENES),
-    }),
-    async (result, c) => {
-      if (result.success) return;
-      await recordVoiceEvent({
-        feature: 'tts',
-        outcome: 'input_rejected',
-        reasonCode: 'invalid_voice_request',
-      });
-      return c.json({
-        error: 'invalid_voice_request',
-        message: '朗读参数无效',
-      }, 400);
-    },
-  ),
+  bodyLimit({ maxSize: 32 * 1024, onError: (c) => c.json({ error: 'invalid_voice_request', message: '朗读内容过长' }, 413) }),
+  zValidator('json', ttsInput, async (result, c) => {
+    if (result.success) return;
+    await recordVoiceEvent({ feature: 'tts', outcome: 'input_rejected', reasonCode: 'invalid_voice_request' });
+    return c.json({ error: 'invalid_voice_request', message: '朗读参数无效' }, 400);
+  }),
   async (c) => {
-    const auth = c.get('auth');
+    const signal = c.req.raw.signal;
+    if (signal.aborted) return voiceFailure(c, 'cancelled');
+    const operationId = voiceOperation(c);
+    if (!operationId) return c.json({ error: 'invalid_voice_request', message: '朗读任务标识无效' }, 400);
     const body = c.req.valid('json');
     const startedAt = Date.now();
-    const requestId = c.req.header('x-request-id')?.slice(0, 128) || randomUUID();
-    c.header('X-Request-Id', requestId);
-    const lease = acquireConcurrency('tts', `${auth.type}:${auth.sub}`, {
-      global: config.voice.ttsConcurrency,
-      perSubject: config.voice.ttsConcurrencyPerSubject,
+    const meta = {
+      ...voiceRequestMeta(c, operationId), feature: 'tts' as const,
+      units: body.text.length, scene: body.scene, playbackId: body.playbackId,
+    };
+    const lease = acquireConcurrency('tts', meta.subjectType + ':' + meta.subjectId, {
+      global: config.voice.ttsConcurrency, perSubject: config.voice.ttsConcurrencyPerSubject,
     });
     if (!lease) {
-      await recordVoiceEvent({
-        feature: 'tts',
-        outcome: 'concurrency_rejected',
-        subjectType: auth.type,
-        subjectId: auth.sub,
-        units: body.text.length,
-        scene: body.scene,
-        engine: 'neural',
-        requestId,
-      });
-      return c.json({
-        error: 'voice_busy',
-        message: '语音服务正忙，请稍后再试',
-      }, 429);
+      await recordVoiceEvent({ ...meta, outcome: 'concurrency_rejected' });
+      return c.json({ error: 'voice_busy', message: '语音服务正忙，请稍后再试' }, 429);
     }
-
+    let settle: ((success: boolean) => Promise<boolean>) | undefined;
     try {
-      if (!canCallVoiceProvider('tts')) {
-        await recordVoiceEvent({
-          feature: 'tts',
-          outcome: 'circuit_open',
-          subjectType: auth.type,
-          subjectId: auth.sub,
-          units: body.text.length,
-          latencyMs: Date.now() - startedAt,
-          scene: body.scene,
-          engine: 'neural',
-          reasonCode: 'provider_circuit_open',
-          requestId,
-        });
-        return c.json({
-          error: 'voice_provider_unavailable',
-          message: '云端语音暂不可用',
-        }, 503);
+      // 约束 #9、#18：健康检查、熔断和实际合成共用同一份版本快照。
+      const snapshot = await getTtsRenderSnapshot(body.configVersion);
+      if (signal.aborted) return voiceFailure(c, 'cancelled');
+      if (!snapshot) return c.json({ error: 'voice_config_changed', message: '朗读配置已变更，请重新开始' }, 409);
+      const metadata = { ...meta, providerId: snapshot.provider, providerModel: snapshot.model, configVersion: snapshot.promptVersion };
+      if (!snapshot.configured) {
+        await recordVoiceEvent({ ...metadata, outcome: 'not_configured' });
+        return voiceFailure(c, 'not_configured');
       }
-      const quota = await checkAndConsume(auth.type, auth.sub, 'tts', body.text.length);
-      if (!quota.allowed) {
-        await recordVoiceEvent({
-          feature: 'tts',
-          outcome: 'quota_exceeded',
-          subjectType: auth.type,
-          subjectId: auth.sub,
-          units: body.text.length,
-          scene: body.scene,
-          engine: 'neural',
-          requestId,
-        });
-        return c.json({
-          error: 'voice_quota_exceeded',
-          message: '今日语音合成额度已用完',
-          quota: quota.snapshot.tts,
-        }, 429);
+      if (!canCallVoiceProvider(snapshot.circuitKey, true)) {
+        await recordVoiceEvent({ ...metadata, outcome: 'circuit_open', reasonCode: 'provider_circuit_open' });
+        return voiceFailure(c);
       }
-
-      const profiled = buildProfiledTtsRequest(body);
-      const synth = await synthesizeSiliconFlowSpeech(profiled.input, {
-        speed: profiled.speed,
-        voice: profiled.voice,
-        signal: c.req.raw.signal,
+      const reservation = await reserveVoiceQuota({
+        ...metadata,
+        payloadHash: speechDigest(body, snapshot.promptVersion),
       });
-      if (synth.code !== 'cancelled') {
-        recordVoiceProviderResult('tts', Boolean(synth.bytes?.byteLength));
+      if (!reservation.ok) {
+        await recordVoiceEvent({ ...metadata, outcome: reservation.reason === 'quota' ? 'quota_exceeded' : reservation.reason });
+        return rejectVoiceReservation(c, 'tts', reservation.reason);
       }
-      if (!synth.bytes?.byteLength) {
-        await recordVoiceEvent({
-          feature: 'tts',
-          outcome: synth.code ?? 'provider_unavailable',
-          subjectType: auth.type,
-          subjectId: auth.sub,
-          units: body.text.length,
-          latencyMs: Date.now() - startedAt,
-          scene: body.scene,
-          engine: 'neural',
-          reasonCode: synth.code,
-          requestId,
-          providerStatus: synth.providerStatus,
-          providerTraceId: synth.providerTraceId,
-        });
-        if (synth.code === 'timeout') {
-          return c.json({ error: 'voice_timeout', message: '语音合成超时，请重试' }, 504);
-        }
-        if (synth.code === 'cancelled') {
-          return c.json({ error: 'request_cancelled', message: '语音合成已取消' }, 408);
-        }
-        if (synth.code === 'provider_quota') {
-          return c.json({ error: 'voice_provider_quota', message: '云端语音额度暂不可用' }, 503);
-        }
-        if (synth.code === 'provider_auth' || synth.code === 'not_configured') {
-          return c.json({ error: 'voice_provider_auth', message: '云端语音配置异常' }, 503);
-        }
-        return c.json({
-          error: 'voice_provider_unavailable',
-          message: '云端语音暂不可用',
-        }, 503);
+      settle = reservation.settle;
+      if (signal.aborted) return voiceFailure(c, 'cancelled');
+      const budget = await consumeVoiceAttempt(metadata);
+      if (signal.aborted) return voiceFailure(c, 'cancelled');
+      if (!budget.allowed) {
+        c.header('Retry-After', String(budget.retryAfterSec));
+        await recordVoiceEvent({ ...metadata, outcome: 'rate_limited' });
+        return voiceFailure(c, 'attempt_budget');
       }
-
-      await recordVoiceEvent({
-        feature: 'tts',
-        outcome: 'success',
-        subjectType: auth.type,
-        subjectId: auth.sub,
-        units: body.text.length,
-        latencyMs: Date.now() - startedAt,
-        scene: body.scene,
-        engine: 'neural',
-        requestId,
-        providerStatus: synth.providerStatus,
-        providerTraceId: synth.providerTraceId,
-      });
+      const attemptStartedAt = Date.now();
+      const synth = await synthesizeTts(snapshot, { ...body, signal });
+      const success = Boolean(synth.bytes?.byteLength);
+      if (synth.code !== 'cancelled') recordVoiceProviderResult(snapshot.circuitKey, success);
+      const outcome = success ? 'success' : synth.code ?? 'provider_unavailable';
+      const upstream = { providerStatus: synth.providerStatus, providerTraceId: synth.providerTraceId };
+      const validReservation = await settle(success);
+      settle = undefined;
+      await Promise.all([
+        recordVoiceEvent({ ...metadata, ...upstream, outcome, providerAttempt: true, latencyMs: Date.now() - attemptStartedAt }),
+        recordVoiceEvent({ ...metadata, ...upstream, outcome: validReservation ? outcome : 'timeout', latencyMs: Date.now() - startedAt, reasonCode: synth.code }),
+      ]);
+      if (!validReservation) return voiceFailure(c, 'timeout');
+      if (!synth.bytes) return voiceFailure(c, synth.code);
       return new Response(synth.bytes, {
         headers: {
-          'Content-Type': 'audio/mpeg',
-          'Cache-Control': 'private, max-age=3600',
-          'X-Request-Id': requestId,
-          'X-Voice-Style': body.voiceStyleId,
-          'X-Tts-Prompt-Version': profiled.promptVersion,
+          'Content-Type': 'audio/mpeg', 'Cache-Control': 'private, no-store',
+          'X-Request-Id': meta.requestId, 'X-Voice-Style': body.voiceStyleId,
+          'X-Tts-Prompt-Version': snapshot.promptVersion, 'X-Tts-Provider': snapshot.provider, 'X-Tts-Model': snapshot.model,
         },
       });
     } finally {
+      await settle?.(false).catch(() => undefined);
       lease.release();
     }
   },
 );
 
-aiRoutes.post('/stt/transcribe', async (c) => {
-  const auth = c.get('auth');
-  const startedAt = Date.now();
-  const requestId = c.req.header('x-request-id')?.slice(0, 128) || randomUUID();
-  c.header('X-Request-Id', requestId);
-  const contentLength = Number(c.req.header('content-length') ?? 0);
-  if (contentLength > config.voice.maxSttBytes + 128 * 1024) {
-    await recordVoiceEvent({
-      feature: 'stt',
-      outcome: 'input_rejected',
-      subjectType: auth.type,
-      subjectId: auth.sub,
-      reasonCode: 'audio_too_large',
-      requestId,
-    });
-    return c.json({
-      error: 'audio_too_large',
-      message: '录音不能超过 2 MiB',
-    }, 413);
-  }
+const sttBodyLimit = config.voice.maxSttBytes + 128 * 1024;
+const sttTooLarge = { error: 'audio_too_large', message: '录音文件或请求体过大' };
+aiRoutes.post(
+  '/stt/transcribe',
+  // 约束 #7：限制完整 multipart，先于 FormData 解析和供应商调用。
+  bodyLimit({ maxSize: sttBodyLimit, onError: (c) => c.json(sttTooLarge, 413) }),
+  async (c) => {
+    const signal = c.req.raw.signal;
+    if (signal.aborted) return voiceFailure(c, 'cancelled');
+    const startedAt = Date.now();
+    const operationId = voiceOperation(c);
+    if (!operationId) return c.json({ error: 'audio_invalid', message: '识别任务标识无效' }, 400);
+    const meta = { ...voiceRequestMeta(c, operationId), feature: 'stt' as const, providerId: 'siliconflow' };
+    async function rejectInput(code: string, message: string, status: 400 | 413 | 415 | 422) {
+      await recordVoiceEvent({ ...meta, outcome: 'input_rejected', reasonCode: code });
+      return c.json({ error: code, message }, status);
+    }
 
-  let form: FormData;
-  try {
-    form = await c.req.formData();
-  } catch {
-    await recordVoiceEvent({
-      feature: 'stt',
-      outcome: 'input_rejected',
-      subjectType: auth.type,
-      subjectId: auth.sub,
-      reasonCode: 'audio_missing',
-      requestId,
+    let form: FormData;
+    try {
+      form = await c.req.formData();
+    } catch {
+      if (signal.aborted) return voiceFailure(c, 'cancelled');
+      return rejectInput('audio_missing', '请上传音频文件', 400);
+    }
+    const files = form.getAll('file');
+    if (files.length !== 1 || typeof files[0] === 'string' || [...form.keys()].some((field) => field !== 'file')) {
+      return rejectInput('audio_missing', '请上传一份音频文件', 400);
+    }
+    const file = files[0];
+    let validated: Awaited<ReturnType<typeof validateSttAudio>>;
+    try {
+      validated = await validateSttAudio(file);
+    } catch (error) {
+      if (!(error instanceof SttInputError)) throw error;
+      const message = error.code === 'audio_too_large' ? sttTooLarge.message
+        : error.code === 'audio_too_long' ? '单次录音不能超过 60 秒'
+        : error.code === 'audio_type_unsupported' ? '不支持这种音频格式' : '录音文件无效';
+      return rejectInput(error.code, message, error.status);
+    }
+    if (signal.aborted) return voiceFailure(c, 'cancelled');
+    const metadata = { ...meta, units: validated.durationSec };
+    const lease = acquireConcurrency('stt', meta.subjectType + ':' + meta.subjectId, {
+      global: config.voice.sttConcurrency, perSubject: config.voice.sttConcurrencyPerSubject,
     });
-    return c.json({ error: 'audio_missing', message: '请上传音频文件' }, 400);
-  }
-  const file = form.get('file');
-  if (!file || typeof file === 'string') {
-    await recordVoiceEvent({
-      feature: 'stt',
-      outcome: 'input_rejected',
-      subjectType: auth.type,
-      subjectId: auth.sub,
-      reasonCode: 'audio_missing',
-      requestId,
-    });
-    return c.json({ error: 'audio_missing', message: '请上传音频文件' }, 400);
-  }
-
-  let validated: Awaited<ReturnType<typeof validateSttAudio>>;
-  try {
-    validated = await validateSttAudio(file);
-  } catch (error) {
-    if (!(error instanceof SttInputError)) throw error;
-    const message = error.code === 'audio_too_large'
-      ? '录音不能超过 2 MiB'
-      : error.code === 'audio_too_long'
-        ? '单次录音不能超过 60 秒'
-        : error.code === 'audio_type_unsupported'
-          ? '不支持这种音频格式'
-          : '录音文件无效';
-    await recordVoiceEvent({
-      feature: 'stt',
-      outcome: 'input_rejected',
-      subjectType: auth.type,
-      subjectId: auth.sub,
-      reasonCode: error.code,
-      requestId,
-    });
-    return c.json({ error: error.code, message }, error.status);
-  }
-
-  const lease = acquireConcurrency('stt', `${auth.type}:${auth.sub}`, {
-    global: config.voice.sttConcurrency,
-    perSubject: config.voice.sttConcurrencyPerSubject,
-  });
-  if (!lease) {
-    await recordVoiceEvent({
-      feature: 'stt',
-      outcome: 'concurrency_rejected',
-      subjectType: auth.type,
-      subjectId: auth.sub,
-      units: validated.durationSec,
-      engine: 'neural',
-      requestId,
-    });
-    return c.json({ error: 'voice_busy', message: '语音服务正忙，请稍后再试' }, 429);
-  }
-
-  try {
-    if (!canCallVoiceProvider('stt')) {
-      await recordVoiceEvent({
-        feature: 'stt',
-        outcome: 'circuit_open',
-        subjectType: auth.type,
-        subjectId: auth.sub,
-        units: validated.durationSec,
-        latencyMs: Date.now() - startedAt,
-        engine: 'neural',
-        reasonCode: 'provider_circuit_open',
-        requestId,
+    if (!lease) {
+      await recordVoiceEvent({ ...metadata, outcome: 'concurrency_rejected' });
+      return c.json({ error: 'voice_busy', message: '语音服务正忙，请稍后再试' }, 429);
+    }
+    let settle: ((success: boolean) => Promise<boolean>) | undefined;
+    const attemptMetrics: Promise<void>[] = [];
+    try {
+      if (!canCallVoiceProvider('stt')) {
+        await recordVoiceEvent({ ...metadata, outcome: 'circuit_open', reasonCode: 'provider_circuit_open' });
+        return voiceFailure(c);
+      }
+      const reservation = await reserveVoiceQuota({
+        ...metadata,
+        payloadHash: voicePayloadDigest(validated.mime, validated.bytes),
+        ...(operationId.startsWith('asr_rt_')
+          ? { predecessorHash: realtimeAsrDigest(operationId), requireNewResult: true } : {}),
       });
-      return c.json({
-        error: 'voice_provider_unavailable',
-        message: '云端语音暂不可用',
-      }, 503);
-    }
-    const quota = await checkAndConsume(auth.type, auth.sub, 'stt', validated.durationSec);
-    if (!quota.allowed) {
-      await recordVoiceEvent({
-        feature: 'stt',
-        outcome: 'quota_exceeded',
-        subjectType: auth.type,
-        subjectId: auth.sub,
-        units: validated.durationSec,
-        engine: 'neural',
-        requestId,
+      if (!reservation.ok) {
+        await recordVoiceEvent({ ...metadata, outcome: reservation.reason === 'quota' ? 'quota_exceeded' : reservation.reason });
+        return rejectVoiceReservation(c, 'stt', reservation.reason);
+      }
+      settle = reservation.settle;
+      if (signal.aborted) return voiceFailure(c, 'cancelled');
+      const audio = validated.bytes.buffer.slice(
+        validated.bytes.byteOffset, validated.bytes.byteOffset + validated.bytes.byteLength,
+      ) as ArrayBuffer;
+      let retryAfterSec = 0;
+      const stt = await transcribeSiliconFlowAudio(audio, file.name || 'voice.m4a', validated.mime, signal, {
+        beforeAttempt: async () => {
+          const budget = await consumeVoiceAttempt(metadata);
+          if (!budget.allowed) retryAfterSec = budget.retryAfterSec;
+          return budget.allowed;
+        },
+        onAttempt: (result, providerModel, latencyMs) => {
+          attemptMetrics.push(recordVoiceEvent({
+            ...metadata, providerModel, latencyMs, providerAttempt: true,
+            outcome: result.text ? 'success' : result.code ?? 'provider_unavailable',
+            providerStatus: result.providerStatus, providerTraceId: result.providerTraceId,
+          }));
+        },
       });
-      return c.json({
-        error: 'voice_quota_exceeded',
-        message: '今日语音识别额度已用完',
-        quota: quota.snapshot.stt,
-      }, 429);
-    }
-
-    const audio = validated.bytes.buffer.slice(
-      validated.bytes.byteOffset,
-      validated.bytes.byteOffset + validated.bytes.byteLength,
-    ) as ArrayBuffer;
-    const stt = await transcribeSiliconFlowAudio(
-      audio,
-      file.name || 'voice.m4a',
-      validated.mime,
-      c.req.raw.signal,
-    );
-    if (stt.code !== 'cancelled') {
-      recordVoiceProviderResult('stt', Boolean(stt.text) || stt.code === 'no_speech');
-    }
-    if (!stt.text) {
-      await refundSttQuota(auth.type, auth.sub, validated.durationSec).catch(() => undefined);
+      if (stt.code !== 'cancelled' && stt.code !== 'attempt_budget') {
+        recordVoiceProviderResult('stt', Boolean(stt.text) || stt.code === 'no_speech');
+      }
+      const validReservation = await settle(Boolean(stt.text));
+      settle = undefined;
       await recordVoiceEvent({
-        feature: 'stt',
-        outcome: stt.code ?? 'provider_unavailable',
-        subjectType: auth.type,
-        subjectId: auth.sub,
-        units: validated.durationSec,
-        latencyMs: Date.now() - startedAt,
-        engine: 'neural',
-        reasonCode: stt.code,
-        requestId,
-        providerStatus: stt.providerStatus,
-        providerTraceId: stt.providerTraceId,
+        ...metadata, providerModel: stt.model, providerStatus: stt.providerStatus, providerTraceId: stt.providerTraceId,
+        outcome: validReservation ? (stt.text ? 'success' : stt.code ?? 'provider_unavailable') : 'timeout',
+        reasonCode: stt.code, latencyMs: Date.now() - startedAt,
       });
-      if (stt.code === 'no_speech') {
-        return c.json({ error: 'no_speech', message: '没听清，请按住再说一次' }, 422);
+      if (!validReservation) return voiceFailure(c, 'timeout');
+      if (!stt.text) {
+        if (stt.code === 'attempt_budget' && retryAfterSec) c.header('Retry-After', String(retryAfterSec));
+        return voiceFailure(c, stt.code);
       }
-      if (stt.code === 'timeout') {
-        return c.json({ error: 'voice_timeout', message: '语音识别超时，请重试' }, 504);
-      }
-      if (stt.code === 'cancelled') {
-        return c.json({ error: 'request_cancelled', message: '语音识别已取消' }, 408);
-      }
-      if (stt.code === 'provider_quota') {
-        return c.json({ error: 'voice_provider_quota', message: '云端语音额度暂不可用' }, 503);
-      }
-      if (stt.code === 'provider_auth' || stt.code === 'not_configured') {
-        return c.json({ error: 'voice_provider_auth', message: '云端语音配置异常' }, 503);
-      }
-      return c.json({ error: 'voice_provider_unavailable', message: '云端语音暂不可用' }, 503);
+      return c.json({ text: stt.text, quality: stt.quality ?? 'unknown' });
+    } finally {
+      await settle?.(false).catch(() => undefined);
+      lease.release();
+      await Promise.allSettled(attemptMetrics);
     }
-
-    await recordVoiceEvent({
-      feature: 'stt',
-      outcome: 'success',
-      subjectType: auth.type,
-      subjectId: auth.sub,
-      units: validated.durationSec,
-      latencyMs: Date.now() - startedAt,
-      engine: 'neural',
-      requestId,
-      providerStatus: stt.providerStatus,
-      providerTraceId: stt.providerTraceId,
-    });
-    return c.json({ text: stt.text });
-  } finally {
-    lease.release();
-  }
-});
+  },
+);

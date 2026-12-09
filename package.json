@@ -34,11 +34,13 @@
     "music-metadata": "^11.14.0",
     "pg": "^8.16.0",
     "tencentcloud-sdk-nodejs-sms": "^4.1.240",
+    "ws": "^8.23.1",
     "zod": "^3.25.28"
   },
   "devDependencies": {
     "@types/node": "^22.15.21",
     "@types/pg": "^8.15.2",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3"
   }

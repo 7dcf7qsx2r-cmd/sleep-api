@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { config } from '../config.js';
 import { query } from '../db/client.js';
-import { getVoiceProviderStatus } from '../services/providerCircuit.js';
+import { assembleVoiceProviderStatus } from '../services/ttsProviderSettings.js';
 import { getConcurrencySnapshot } from '../services/concurrency.js';
 
 export const healthRoutes = new Hono();
@@ -47,9 +47,9 @@ healthRoutes.get('/health', async (c) => {
   });
 });
 
-/** 只读取本地配置与熔断状态，不向供应商发起计费请求。 */
-healthRoutes.get('/health/providers', (c) => {
-  const voice = getVoiceProviderStatus();
+/** 只读取本地配置、已保存的供应商选择与熔断状态，不向供应商发起计费请求。 */
+healthRoutes.get('/health/providers', async (c) => {
+  const voice = await assembleVoiceProviderStatus();
   c.header('Cache-Control', 'no-store');
   return c.json({
     status: voice.stt.status === 'available' && voice.tts.status === 'available'

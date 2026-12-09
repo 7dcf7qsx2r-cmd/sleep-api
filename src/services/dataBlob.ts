@@ -1,6 +1,7 @@
 import { query, withTransaction, type SqlQuery } from '../db/client.js';
 import { isMemoryPrivateDomain, mergeMemorySyncData, memoryPrivateDomains } from './memorySync.js';
 import type { OwnerRef } from '../lib/owner.js';
+import { projectSleepAudioSyncData } from './sleepAudioProjection.js';
 
 export const SYNC_DOMAINS = [
   'profile',
@@ -51,7 +52,7 @@ export async function getBlob(owner: OwnerRef, domain: string, q: SqlQuery = que
   if (!r) return null;
   return {
     domain: r.domain,
-    data: r.data,
+    data: projectSleepAudioSyncData(r.domain, r.data),
     version: r.version,
     updatedAt: r.updated_at.toISOString(),
   };
@@ -71,7 +72,7 @@ export async function listBlobs(owner: OwnerRef): Promise<DataBlobRow[]> {
   );
   return row.rows.map((r) => ({
     domain: r.domain,
-    data: r.data,
+    data: projectSleepAudioSyncData(r.domain, r.data),
     version: r.version,
     updatedAt: r.updated_at.toISOString(),
   }));
@@ -91,7 +92,7 @@ export async function listBlobsSince(owner: OwnerRef, since: Date): Promise<Data
   );
   return row.rows.map((r) => ({
     domain: r.domain,
-    data: r.data,
+    data: projectSleepAudioSyncData(r.domain, r.data),
     version: r.version,
     updatedAt: r.updated_at.toISOString(),
   }));
@@ -112,6 +113,7 @@ export async function upsertBlob(
     }
     data = mergeMemorySyncData(domain, previous?.data, data);
   }
+  if (domain === 'sleep_audio_clips') data = projectSleepAudioSyncData(domain, data);
   const args = [owner.ownerType, owner.ownerId, domain, expectedVersion, JSON.stringify(data)];
   const change = expectedVersion === 0
     ? `INSERT INTO data_blobs (owner_type, owner_id, domain, data, version)
@@ -133,7 +135,7 @@ export async function upsertBlob(
   );
   const row = rows[0];
   if (!row) return { ok: false, conflict: await getBlob(owner, domain, q) };
-  return { ok: true, row: { domain: row.domain, data: row.data, version: row.version, updatedAt: row.updated_at.toISOString() } };
+  return { ok: true, row: { domain: row.domain, data: projectSleepAudioSyncData(row.domain, row.data), version: row.version, updatedAt: row.updated_at.toISOString() } };
 }
 
 function keepExistingCloudDecision(previous: unknown, incoming: unknown): boolean {

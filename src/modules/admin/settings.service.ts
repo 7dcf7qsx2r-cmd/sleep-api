@@ -8,6 +8,7 @@ export const ADMIN_PERMISSIONS = [
   { key: 'iot:accounts', label: '查看和查找设备绑定账号' },
   { key: 'iot:raw', label: '查看已脱敏 MQTT 报文原文' },
   { key: 'iot:unbind', label: '解除设备绑定' },
+  { key: 'ontology:read', label: '查看本体词典及版本' },
   { key: 'users:read', label: '查看用户' },
   { key: 'users:write', label: '管理用户状态' },
   { key: 'products:read', label: '查看商品' },

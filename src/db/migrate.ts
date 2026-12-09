@@ -47,6 +47,23 @@ export const MIGRATION_STATEMENTS = [
   `ALTER TABLE ai_usage_daily ADD COLUMN IF NOT EXISTS tts_chars INT NOT NULL DEFAULT 0`,
   `CREATE INDEX IF NOT EXISTS idx_ai_usage_subject
   ON ai_usage_daily (subject_type, subject_id, usage_date)`,
+  `CREATE TABLE IF NOT EXISTS voice_quota_reservations (
+    subject_type TEXT NOT NULL,
+    subject_id UUID NOT NULL,
+    feature TEXT NOT NULL CHECK (feature IN ('stt', 'tts')),
+    operation_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    units INT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('reserved', 'committed', 'released')),
+    lease_id UUID,
+    expires_at TIMESTAMPTZ,
+    attempts INT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (subject_type, subject_id, feature, operation_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS voice_reservations_expiry_idx
+   ON voice_quota_reservations (expires_at) WHERE lease_id IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS rate_limit_buckets (
   key_hash TEXT NOT NULL,
   action TEXT NOT NULL,
@@ -77,6 +94,16 @@ export const MIGRATION_STATEMENTS = [
   `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS engine TEXT`,
   `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS reason_code TEXT`,
   `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS request_id TEXT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS provider_id TEXT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS provider_model TEXT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS config_version TEXT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS playback_id TEXT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS operation_id TEXT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS first_audio_ms INT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS first_transcript_ms INT`,
+  `ALTER TABLE voice_usage_events ADD COLUMN IF NOT EXISTS provider_attempt BOOLEAN NOT NULL DEFAULT FALSE`,
+  `ALTER TABLE voice_usage_events DROP CONSTRAINT IF EXISTS voice_usage_events_feature_check,
+    ADD CONSTRAINT voice_usage_events_feature_check CHECK (feature IN ('stt', 'tts', 'guest_mint', 'client_playback', 'client_asr'))`,
   `CREATE INDEX IF NOT EXISTS idx_voice_usage_events_feature_time
   ON voice_usage_events (feature, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_guest_device
@@ -718,6 +745,43 @@ export const MIGRATION_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_garden_help_daily_owner_day
    ON garden_help_daily (owner_id, day)`,
+
+  `CREATE TABLE IF NOT EXISTS tts_provider_settings (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'siliconflow',
+    xiaomi_api_key TEXT,
+    voice_map_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT tts_provider_settings_provider_check CHECK (provider IN ('siliconflow', 'xiaomi'))
+  )`,
+  `INSERT INTO tts_provider_settings (id, provider)
+   VALUES ('default', 'siliconflow')
+   ON CONFLICT (id) DO NOTHING`,
+  `ALTER TABLE tts_provider_settings ADD COLUMN IF NOT EXISTS previous_config_version TEXT`,
+  `CREATE TABLE IF NOT EXISTS tts_render_revisions (
+    version TEXT PRIMARY KEY,
+    provider TEXT NOT NULL CHECK (provider IN ('siliconflow', 'xiaomi')),
+    voice_map_json JSONB NOT NULL,
+    last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS tts_provider_drafts (
+    id TEXT PRIMARY KEY,
+    revision UUID NOT NULL,
+    input_json JSONB NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS voice_stream_settings (
+    feature TEXT PRIMARY KEY CHECK (feature IN ('tts', 'stt')),
+    revision UUID NOT NULL DEFAULT gen_random_uuid(),
+    active JSONB NOT NULL,
+    draft JSONB,
+    draft_revision UUID,
+    verified JSONB,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `INSERT INTO voice_stream_settings (feature, active) VALUES
+    ('tts', '{"rollout":{"mode":"off","userIds":[]}}'),
+    ('stt', '{"provider":"siliconflow","region":"cn-beijing","rollout":{"mode":"off","userIds":[]}}')
+    ON CONFLICT (feature) DO NOTHING`,
 
   // === 6 周睡眠节律计划 ===
   ...CBTI_MIGRATION_STATEMENTS,

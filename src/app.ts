@@ -39,7 +39,8 @@ export function createApp() {
     cors({
       origin: (origin) => isAllowedOrigin(origin) ? origin : undefined,
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization'],
+      allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'Idempotency-Key'],
+      exposeHeaders: ['X-Request-Id', 'X-Voice-Style', 'X-Tts-Prompt-Version', 'X-Tts-Provider', 'X-Tts-Model', 'Retry-After'],
       credentials: false,
     }),
   );

@@ -11,12 +11,15 @@ export type SttUpstreamResult = {
     | 'not_configured'
     | 'cancelled'
     | 'timeout'
+    | 'attempt_budget'
     | 'no_speech'
     | 'provider_auth'
     | 'provider_quota'
     | 'provider_unavailable';
   providerStatus?: number;
   providerTraceId?: string;
+  model?: string;
+  quality?: 'unknown' | 'needs_review';
 };
 
 /** 须短于客户端 45s 上传超时，否则客户端放弃后服务端仍在计费。 */
@@ -38,11 +41,8 @@ export function cleanSttTranscript(raw: string): string {
 export const STT_HEDGE_DELAY_MS = 2_500;
 const STT_MAX_ATTEMPTS = 2;
 
-/** 备用模型的鉴权/额度错误不代表主模型不可用，不能据此提前结束。 */
-function isFinalResult(result: SttUpstreamResult, model: string): boolean {
-  if (result.text || result.code === 'no_speech') return true;
-  return model === STT_MODEL
-    && (result.code === 'provider_auth' || result.code === 'provider_quota');
+function comparableText(text: string): string {
+  return text.toLowerCase().replace(/[\p{P}\s]+/gu, '');
 }
 
 export async function transcribeSiliconFlowAudio(
@@ -50,8 +50,13 @@ export async function transcribeSiliconFlowAudio(
   filename: string,
   mimeType: string,
   signal?: AbortSignal,
-  options?: { hedgeDelayMs?: number },
+  options?: {
+    hedgeDelayMs?: number;
+    beforeAttempt?: () => Promise<boolean>;
+    onAttempt?: (result: SttUpstreamResult, model: string, latencyMs: number) => void;
+  },
 ): Promise<SttUpstreamResult> {
+  if (signal?.aborted) return { text: null, code: 'cancelled' };
   if (!config.siliconflowApiKey) {
     return { text: null, code: 'not_configured' };
   }
@@ -66,53 +71,86 @@ export async function transcribeSiliconFlowAudio(
   }, STT_PROVIDER_TIMEOUT_MS);
   const attempts: AbortController[] = [];
   let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+  let reviewTimer: ReturnType<typeof setTimeout> | undefined;
 
   try {
     const result = await new Promise<SttUpstreamResult>((resolve) => {
       let settled = false;
       let pending = 0;
-      let lastFailure: SttUpstreamResult = { text: null, code: 'provider_unavailable' };
+      let winner: SttUpstreamResult | undefined;
+      const results = new Map<string, SttUpstreamResult>();
       const finish = (value: SttUpstreamResult) => {
         if (settled) return;
         settled = true;
+        controller.signal.removeEventListener('abort', finishAborted);
         resolve(value);
       };
+      const finishAborted = () => finish(winner ?? { text: null, code: timedOut ? 'timeout' : 'cancelled' });
+      controller.signal.addEventListener('abort', finishAborted, { once: true });
+
       const launch = () => {
-        if (settled || attempts.length >= STT_MAX_ATTEMPTS) return;
+        if (settled || controller.signal.aborted || attempts.length >= STT_MAX_ATTEMPTS) return;
         const model = attempts.length === 0 ? STT_MODEL : STT_FALLBACK_MODEL;
         const attempt = new AbortController();
         attempts.push(attempt);
         const onAbort = () => attempt.abort(controller.signal.reason);
         controller.signal.addEventListener('abort', onAbort, { once: true });
         pending += 1;
-        void requestOnce(audio, filename, mimeType, model, attempt.signal).then((value) => {
+        const run = async (): Promise<SttUpstreamResult> => {
+          try {
+            if (options?.beforeAttempt && !await options.beforeAttempt()) return { text: null, code: 'attempt_budget' };
+          } catch {
+            return { text: null, code: 'provider_unavailable' };
+          }
+          if (attempt.signal.aborted || settled) return { text: null, code: 'cancelled' };
+          const startedAt = Date.now();
+          const value = await requestOnce(audio, filename, mimeType, model, attempt.signal);
+          options?.onAttempt?.(attempt.signal.aborted ? { text: null, code: 'cancelled' } : value, model, Date.now() - startedAt);
+          return value;
+        };
+        void run().then((raw) => {
           controller.signal.removeEventListener('abort', onAbort);
           pending -= 1;
-          if (isFinalResult(value, model)) {
-            finish(value);
+          if (settled) return;
+          const value: SttUpstreamResult = { ...raw, model };
+          results.set(model, value);
+          if (value.text) {
+            if (winner?.text) {
+              finish({ ...winner, quality: comparableText(winner.text) === comparableText(value.text) ? 'unknown' : 'needs_review' });
+              return;
+            }
+            winner = { ...value, quality: 'unknown' };
+            if (pending === 0) finish(winner);
+            else reviewTimer = setTimeout(() => finish(winner!), 180);
             return;
           }
-          if (model === STT_MODEL || lastFailure.code === 'provider_unavailable') lastFailure = value;
-          if (controller.signal.aborted) {
-            if (pending === 0) finish(lastFailure);
+          if (winner) {
+            if (pending === 0) finish(winner);
+            return;
+          }
+          if (attempts.length === 1 && ['provider_auth', 'provider_quota', 'attempt_budget'].includes(value.code ?? '')) {
+            finish(value);
             return;
           }
           if (attempts.length < STT_MAX_ATTEMPTS) {
             clearTimeout(hedgeTimer);
             launch();
           } else if (pending === 0) {
-            finish(lastFailure);
+            // 约束 #3、#9：空转写是候选结果，不能中止仍在途的有效主/备识别。
+            const candidates = [...results.values()];
+            finish(candidates.find((candidate) => candidate.code !== 'no_speech') ?? value);
           }
         });
       };
       launch();
       hedgeTimer = setTimeout(launch, options?.hedgeDelayMs ?? STT_HEDGE_DELAY_MS);
     });
-    if (!result.text && signal?.aborted) return { text: null, code: 'cancelled' };
+    if (signal?.aborted) return { text: null, code: 'cancelled' };
     if (!result.text && timedOut) return { text: null, code: 'timeout' };
     return result;
   } finally {
     clearTimeout(hedgeTimer);
+    clearTimeout(reviewTimer);
     clearTimeout(timer);
     for (const attempt of attempts) attempt.abort();
     signal?.removeEventListener('abort', onExternalAbort);
@@ -126,6 +164,7 @@ async function requestOnce(
   model: string,
   signal: AbortSignal,
 ): Promise<SttUpstreamResult> {
+  if (signal.aborted) return { text: null, code: 'cancelled' };
   try {
     const form = new FormData();
     form.append('model', model);

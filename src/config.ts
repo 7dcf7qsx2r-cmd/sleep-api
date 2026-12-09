@@ -37,6 +37,9 @@ function parseReviewCode(raw: string | undefined): string {
 const databaseUrl = process.env.DATABASE_URL ?? 'postgres://sleep:sleep@localhost:5432/sleep_api';
 const nodeEnv = process.env.NODE_ENV ?? 'development';
 const jwtSecret = process.env.JWT_SECRET ?? 'dev-only-jwt-secret-change-me';
+const semanticPlanMode = process.env.COMPANION_SEMANTIC_PLAN_MODE?.trim();
+const companionSemanticPlanMode: 'off' | 'shadow' | 'active' =
+  semanticPlanMode === 'active' || semanticPlanMode === 'shadow' ? semanticPlanMode : 'off';
 
 export const config = {
   port: intEnv('PORT', 8787),
@@ -52,7 +55,10 @@ export const config = {
   deepseekApiKey: process.env.DEEPSEEK_API_KEY ?? '',
   deepseekApiUrl: process.env.DEEPSEEK_API_URL ?? 'https://api.deepseek.com/v1/chat/completions',
   deepseekModel: process.env.DEEPSEEK_MODEL ?? 'deepseek-chat',
+  companionSemanticPlanMode,
   siliconflowApiKey: process.env.SILICONFLOW_API_KEY ?? '',
+  /** 小米 MiMo 朗读。后台未保存密钥时使用；语音识别仍只用 SiliconFlow。 */
+  mimoApiKey: process.env.MIMO_API_KEY?.trim() ?? '',
   sentryDsn: process.env.SENTRY_DSN ?? '',
   /** 厂商推送雷达数据时的 Bearer Token；留空时拒绝推送。 */
   radarPushSecret: process.env.RADAR_PUSH_SECRET ?? '',

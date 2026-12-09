@@ -12,6 +12,9 @@ import { adminVoiceMetricsRoutes } from './voiceMetrics.js';
 import { adminIotWatchRoutes } from './iotWatch.js';
 import { adminIotMonitorRoutes } from './iotMonitor.js';
 import { adminCbtiRoutes } from './cbti.js';
+import { adminOntologyRoutes } from './ontology.js';
+import { adminTtsProviderRoutes } from './ttsProvider.js';
+import { adminAsrProviderRoutes, adminTtsStreamingRoutes } from './streamingVoice.js';
 
 export const adminRoutes = new Hono();
 
@@ -29,4 +32,8 @@ adminRoutes.route('/uploads', adminUploadRoutes);
 adminRoutes.route('/sleep-intervention', adminSleepInterventionRoutes);
 adminRoutes.route('/voice-metrics', adminVoiceMetricsRoutes);
 adminRoutes.route('/cbti', adminCbtiRoutes);
+adminRoutes.route('/ontology', adminOntologyRoutes);
+adminRoutes.route('/tts-provider/streaming', adminTtsStreamingRoutes);
+adminRoutes.route('/tts-provider', adminTtsProviderRoutes);
+adminRoutes.route('/asr-provider', adminAsrProviderRoutes);
 adminRoutes.route('/', adminSettingsRoutes);

@@ -7,7 +7,7 @@ import {
   type AdminVariables,
 } from '../../middleware/adminAuth.js';
 import { getVoiceMetricsSummary } from '../../services/voiceMetrics.js';
-import { getVoiceProviderStatus } from '../../services/providerCircuit.js';
+import { assembleVoiceProviderStatus } from '../../services/ttsProviderSettings.js';
 import { getConcurrencySnapshot } from '../../services/concurrency.js';
 
 export const adminVoiceMetricsRoutes = new Hono<{ Variables: AdminVariables }>();
@@ -28,7 +28,7 @@ adminVoiceMetricsRoutes.get(
     c.header('Cache-Control', 'no-store');
     return c.json({
       ...(await getVoiceMetricsSummary(hours)),
-      provider: getVoiceProviderStatus(),
+      provider: await assembleVoiceProviderStatus(),
       concurrency: getConcurrencySnapshot(),
       privacy: {
         storesText: false,

@@ -67,6 +67,34 @@ server {
 
     client_max_body_size 50m;
 
+    location = /ai/stt/realtime {
+        proxy_pass http://sleep_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 75s;
+        proxy_send_timeout 75s;
+        proxy_buffering off;
+    }
+
+    location = /ai/tts/stream {
+        proxy_pass http://sleep_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_read_timeout 100s;
+        proxy_send_timeout 100s;
+        proxy_buffering off;
+        gzip off;
+    }
+
     location / {
         proxy_pass http://sleep_api;
         proxy_http_version 1.1;

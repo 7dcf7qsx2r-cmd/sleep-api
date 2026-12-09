@@ -59,6 +59,17 @@ test('备用模型额度不足时不提前结束，等主模型返回', async ()
   assert.equal(result.text, '还是睡不着');
 });
 
+test('备用模型报告没有语音时，主模型的正常结果仍会返回', async () => {
+  globalThis.fetch = async (_input, init) => {
+    if (modelOf(init) === 'TeleAI/TeleSpeechASR') return Response.json({ text: '' });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return Response.json({ text: '请给我讲个睡前故事' });
+  };
+  const result = await transcribeSiliconFlowAudio(audio, 'voice.m4a', 'audio/mp4', undefined, { hedgeDelayMs: 5 });
+  assert.equal(result.text, '请给我讲个睡前故事');
+  assert.equal(result.quality, 'unknown');
+});
+
 test('首个请求很快成功时不补发', async () => {
   let calls = 0;
   globalThis.fetch = async () => {

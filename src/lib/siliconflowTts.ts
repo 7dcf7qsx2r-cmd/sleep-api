@@ -1,7 +1,7 @@
 import { config } from '../config.js';
+import { MAX_TTS_PROVIDER_CHARS, TTS_MODEL } from './ttsVoiceProfiles.js';
 
 const SILICONFLOW_SPEECH_URL = 'https://api.siliconflow.cn/v1/audio/speech';
-const TTS_MODEL = 'FunAudioLLM/CosyVoice2-0.5B';
 const DEFAULT_VOICE = `${TTS_MODEL}:anna`;
 
 export interface SiliconFlowTtsOptions {
@@ -22,6 +22,8 @@ export async function synthesizeSiliconFlowSpeech(
   input: string,
   options?: SiliconFlowTtsOptions,
 ): Promise<SiliconFlowTtsResult> {
+  if (options?.signal?.aborted) return { bytes: null, code: 'cancelled' };
+  if (!input || input.length > MAX_TTS_PROVIDER_CHARS) return { bytes: null, code: 'provider_unavailable' };
   if (!config.siliconflowApiKey) {
     return { bytes: null, code: 'not_configured' };
   }
@@ -44,7 +46,7 @@ export async function synthesizeSiliconFlowSpeech(
       },
       body: JSON.stringify({
         model: TTS_MODEL,
-        input: input.slice(0, 2000),
+        input,
         voice: options?.voice ?? DEFAULT_VOICE,
         response_format: 'mp3',
         speed: options?.speed ?? 0.9,
@@ -70,6 +72,7 @@ export async function synthesizeSiliconFlowSpeech(
     }
 
     const bytes = await res.arrayBuffer();
+    if (options?.signal?.aborted) return { bytes: null, code: 'cancelled' };
     if (bytes.byteLength === 0) {
       return {
         bytes: null,

@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { query } from '../db/client.js';
+import { query, type SqlQuery } from '../db/client.js';
 import type { SubjectType } from '../lib/jwt.js';
 
 export type QuotaKind = 'chat' | 'interpret' | 'stt' | 'tts';
@@ -88,11 +88,12 @@ function isOver(limit: number, amount: number): boolean {
   return limit > 0 && amount > limit;
 }
 
-async function consume(
+export async function consumeQuota(
   subjectType: SubjectType,
   subjectId: string,
   kind: QuotaKind,
   units: number,
+  run: SqlQuery = query,
 ): Promise<boolean> {
   const lim = limits(subjectType);
   let sql: string;
@@ -138,7 +139,7 @@ async function consume(
     params = [subjectType, subjectId, chars, lim.tts, lim.ttsChars];
   }
 
-  const result = await query(sql, params);
+  const result = await run(sql, params);
   return result.rows.length === 1;
 }
 
@@ -148,8 +149,21 @@ export async function checkAndConsume(
   kind: QuotaKind,
   units = 1,
 ): Promise<{ allowed: boolean; snapshot: Awaited<ReturnType<typeof getQuotaSnapshot>> }> {
-  const allowed = await consume(subjectType, subjectId, kind, units);
+  const allowed = await consumeQuota(subjectType, subjectId, kind, units);
   return { allowed, snapshot: await getQuotaSnapshot(subjectType, subjectId) };
+}
+
+export async function reserveAdditionalSttSeconds(
+  subjectType: SubjectType, subjectId: string, date: string, seconds: number, run: SqlQuery,
+): Promise<boolean> {
+  const result = await run(
+    `UPDATE ai_usage_daily SET stt_seconds = stt_seconds + $4
+     WHERE subject_type = $1 AND subject_id = $2 AND usage_date = $3::date
+       AND ($5::int <= 0 OR stt_seconds + $4 <= $5)
+     RETURNING stt_seconds`,
+    [subjectType, subjectId, date, seconds, limits(subjectType).sttSeconds],
+  );
+  return Boolean(result.rowCount);
 }
 
 /** 退回 checkAndConsume('stt') 预扣的额度（识别失败或没识别到语音时不计费）。 */

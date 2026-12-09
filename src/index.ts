@@ -7,6 +7,8 @@ import { startPushDispatchLoop } from './services/push.js';
 import { registerCbtiPushGate } from './services/cbti/pushGate.js';
 import { startCbtiNightLoop } from './services/cbti/nightMonitor.js';
 import { startCbtiPlanWorker } from './services/cbti/planWorker.js';
+import { reapVoiceQuota } from './services/voiceQuota.js';
+import { installRealtimeAsr } from './services/realtimeAsrGateway.js';
 
 assertProductionConfig();
 
@@ -21,7 +23,7 @@ if (config.sentryDsn) {
 registerCbtiPushGate();
 const app = createApp();
 
-serve({
+const server = serve({
   fetch: app.fetch,
   port: config.port,
 }, (info) => {
@@ -30,6 +32,11 @@ serve({
     console.warn('[sleep-api] DEEPSEEK_API_KEY not set — AI routes will return fallbacks');
   }
   if (!config.usePglite) {
+    const reap = () => void reapVoiceQuota().catch((error: unknown) => {
+      console.warn('[sleep-api] voice quota cleanup failed', error instanceof Error ? error.name : 'unknown');
+    });
+    reap();
+    setInterval(reap, 60_000).unref();
     startIotSleepEpochLoop();
     console.log('[sleep-api] cis_ip 30s sleep-epoch catch-up started');
     startCbtiNightLoop();
@@ -38,3 +45,4 @@ serve({
     console.log('[sleep-api] cbti night monitor and push dispatcher started');
   }
 });
+installRealtimeAsr(server);
