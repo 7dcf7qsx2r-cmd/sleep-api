@@ -245,9 +245,11 @@ describe('cis_ip sleep estimate', () => {
     assert.equal(got.sleepStart, new Date(start).toISOString());
     assert.equal(got.sleepEnd, new Date(start + 60 * EPOCH_MS).toISOString());
     assert.equal(got.durationMinutes, 30);
-    // 分期不可信门控:cis_ip 目前深睡并入「睡眠中」(light),不虚报深睡;总时长不受影响
+    // 旧客户端读取整数 lightMinutes，新客户端区分无呼吸特征的「睡眠中」。
     assert.equal(got.deepMinutes, 0);
     assert.equal(got.lightMinutes, 30);
+    assert.equal(got.pillowMinutes?.unstaged, 30);
+    assert.equal(got.pillowMinutes?.light, 0);
     assert.equal(got.remMinutes, 0);
     assert.equal(got.awakeMinutes, 0);
     assert.equal(got.awakenings, 0);
@@ -265,7 +267,7 @@ describe('cis_ip sleep estimate', () => {
     assert.equal(got.confidence, 'low');
   });
 
-  test('short off-bed after onset counts as WASO, not a new night', () => {
+  test('four minutes of firmware absence without an empty-pillow baseline remain indeterminate', () => {
     const start = Date.parse('2026-09-04T18:00:00.000Z');
     const epochs: SleepEpoch[] = [];
     for (let i = 0; i < 40; i += 1) {
@@ -280,12 +282,14 @@ describe('cis_ip sleep estimate', () => {
     }
     const got = estimatePillowSleep(epochs, '2026-09-05');
     assert.ok(got.sleepStart);
-    assert.equal(got.awakenings, 1);
-    assert.equal(got.awakeMinutes, 4);
+    assert.equal(got.awakenings, 0);
+    assert.equal(got.awakeMinutes, 0);
+    assert.equal(got.pillowMinutes?.offPillow, 0);
+    assert.equal(got.pillowMinutes?.indeterminate, 4);
     assert.equal(got.durationMinutes, 16);
   });
 
-  test('16-min toilet trip mid-night is WASO, session continues after re-entry (续夜)', () => {
+  test('16 minutes of confirmed off-pillow remain in the same session without implying wake', () => {
     const start = Date.parse('2026-09-04T16:00:00.000Z');
     const epochs: SleepEpoch[] = [];
     const push = (n: number, inBed: boolean) => {
@@ -295,7 +299,10 @@ describe('cis_ip sleep estimate', () => {
             inBedRatio: inBed ? 1 : 0,
             hrMean: inBed ? 62 : null,
             brMean: inBed ? 14 : null,
-            motion: inBed ? 0.05 : 0.04,
+            pMean: inBed ? 800 : 300,
+            pLeft: inBed ? 780 : 280,
+            pRight: inBed ? 820 : 320,
+            motion: inBed ? 0.05 : 0,
           }),
         );
       }
@@ -310,8 +317,10 @@ describe('cis_ip sleep estimate', () => {
     // 旧实现会在 06:xx 的 32-epoch 起夜处截断，丢弃后 40 个在枕 epoch
     assert.equal(got.sleepEnd, new Date(start + gapEnd * EPOCH_MS).toISOString());
     assert.equal(got.durationMinutes, 40, '两段在枕都应计入睡眠时长');
-    assert.equal(got.awakeMinutes, 16, '中途起夜计为觉醒');
-    assert.ok(got.awakenings >= 1);
+    assert.equal(got.pillowMinutes?.offPillow, 16);
+    assert.equal(got.awakeMinutes, 0);
+    assert.equal(got.awakenings, 0);
+    assert.equal(got.sessions?.length, 1);
   });
 
   test('sparse and repeated epochs cannot make up a consecutive onset window', () => {
