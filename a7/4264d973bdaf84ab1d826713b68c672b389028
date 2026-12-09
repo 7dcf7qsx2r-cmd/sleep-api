@@ -1,0 +1,65 @@
+tests/tts-provider-settings.test.ts
+  e206bec1d0f02687 1-90
+src/routes/admin/index.ts
+  e206bec1d0f02687 15-17,35-38
+.env.example
+  e206bec1d0f02687 21-24,27-32
+src/routes/admin/voiceMetrics.ts
+  e206bec1d0f02687 10,31
+tests/mimo-tts.test.ts
+  e206bec1d0f02687 1-38
+src/services/ttsSynthesis.ts
+  e206bec1d0f02687 1-54
+src/routes/ai.ts
+  0a716f8840af18bc 1-6,14,20,24-27,32-33,37,403-404,448,460-503,1188-1206,1209-1225,1231,1236,1238-1239,1245-1371,1374-1379,1381-1384,1387-1392,1395-1396,1398,1400-1407,1409-1411,1413-1415,1417-1419,1421-1428,1430-1443,1446-1448,1452,1458-1474,1476-1481,1483-1485,1487-1496,1498-1512,1514-1522,1524-1545,1547-1557,1559-1563,1565-1566
+src/services/ttsProviderSettings.ts
+  e206bec1d0f02687 1-395
+tests/voice-routes-behavior.test.ts
+  0a716f8840af18bc 9,11,41-48,60,64-65,70,143,178,190,201,295,305,316-320,322,325,330-502
+src/lib/mimoTts.ts
+  e206bec1d0f02687 1-118
+src/routes/admin/ttsProvider.ts
+  e206bec1d0f02687 1-157
+src/config.ts
+  e206bec1d0f02687 60-61
+src/routes/health.ts
+  e206bec1d0f02687 4,50-52
+src/services/providerCircuit.ts
+  e206bec1d0f02687 24-32,41-42,57-60,68,74-75
+src/db/migrate.ts
+  e206bec1d0f02687 749-762
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.3",
+  "base_commit_sha": "a74264d973bdaf84ab1d826713b68c672b389028",
+  "prompts": {
+    "0a716f8840af18bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-23T18-04-58-01a1d39f-ea4c-7b52-ab74-41d78e062092_01a207dd-af08-76f0-8a9c-771110acd80d",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 355,
+      "total_deletions": 0,
+      "accepted_lines": 355,
+      "overriden_lines": 0
+    },
+    "e206bec1d0f02687": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "399e239c-6865-409b-8b68-c76142fc82ca",
+        "model": "grok-4.7"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 618,
+      "total_deletions": 0,
+      "accepted_lines": 618,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.gz.cvte.cn/cas/e43b448dc5a719bcac2c2c2681dcf91787e4ceccfdf747e4b40235351b334c02"
+    }
+  }
+}
