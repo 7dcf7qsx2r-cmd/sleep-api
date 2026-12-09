@@ -121,6 +121,71 @@ describe('iot bind', { concurrency: false }, () => {
     assert.equal((await iot.listOwnedIotMessages(USER_B, sn)).length, 1);
   });
 
+  test('pillow v4 returns the same evidence to the owner and watch and preserves archived summaries', async () => {
+    const sn = 'V4PILLOW0001';
+    const nightDate = '2026-12-01';
+    const start = '2026-11-30T17:00:00.000Z';
+    const epochAt = (i: number) => new Date(Date.parse(start) + i * 30_000).toISOString();
+    const api = await import('../src/services/iotSleepEpochs.js');
+    await iot.bindIotDevice({ userId: USER_A, sn, model: 'CIS-IP' });
+    await query(`UPDATE iot_device_bindings SET bound_at = $2::timestamptz - INTERVAL '10 minutes' WHERE sn = $1`, [sn, start]);
+    await query(
+      `INSERT INTO iot_sleep_epochs
+       (sn, product_key, night_date, epoch_start, sample_count, quality, in_bed_ratio, resp_rate, resp_prom, resp_amp, p_left, p_right)
+       SELECT $1, 'cis_ip', $2::date, $3::timestamptz + i * INTERVAL '30 seconds',
+              CASE WHEN i = 51 THEN 12 ELSE 30 END, CASE WHEN i = 51 THEN 'low' ELSE 'ok' END,
+              CASE WHEN occupied THEN 1 ELSE 0 END, CASE WHEN occupied THEN 15 ELSE NULL END,
+              CASE WHEN occupied THEN 35 ELSE 0 END, CASE WHEN occupied THEN 8 ELSE 0 END,
+              CASE WHEN occupied THEN 800 ELSE 110 END, CASE WHEN occupied THEN 900 ELSE 160 END
+       FROM (SELECT i, i BETWEEN 20 AND 145 AND i NOT BETWEEN 70 AND 75 AS occupied
+             FROM generate_series(0, 169) AS slots(i) WHERE i <> 50) fixture`,
+      [sn, nightDate, start],
+    );
+
+    const epochs = await api.getOwnedSleepEpochs(USER_A, sn, nightDate);
+    assert.deepEqual(await api.getWatchSleepEpochs(sn, nightDate), epochs);
+    const at = (i: number) => epochs.find((e) => e.epochStart === epochAt(i));
+    assert.equal(epochs.length, 169);
+    assert.equal(at(50), undefined); // 完全缺测由时间轴补格，没有原始测量行。
+    assert.equal(at(51)?.dataQuality, 'insufficient');
+    assert.equal(at(51)?.sleepStage, 'unknown');
+    assert.equal(at(51)?.unknownReason, 'insufficient_samples');
+    assert.equal(at(73)?.dataQuality, 'valid');
+    assert.equal(at(73)?.pillowContact, 'off');
+    assert.equal(at(73)?.sleepStage, 'unknown');
+    assert.equal(at(73)?.stage, 'off');
+    assert.equal(at(35)?.pillowContact, 'on');
+
+    const owned = await api.getOwnedSleepSummary(USER_A, sn, nightDate);
+    assert.ok(owned?.pillowMinutes);
+    assert.equal(owned.algorithmVersion, 4);
+    assert.equal(owned.pillowMinutes.offPillow, 3);
+    assert.equal(owned.pillowMinutes.missing, 1);
+    await api.recomputePillowNight(sn, nightDate, 'cis_ip');
+    assert.deepEqual((await api.getSleepSession(sn, nightDate))?.pillowMinutes, owned.pillowMinutes);
+    assert.deepEqual((await api.getWatchSleepSummary(sn, nightDate)).pillowMinutes, owned.pillowMinutes);
+    await query(
+      `UPDATE iot_sleep_sessions SET evidence_json = '{"algorithmVersion":3}'::jsonb, duration_minutes = 1 WHERE sn = $1`,
+      [sn],
+    );
+    const refreshed = await api.getWatchSleepSummary(sn, nightDate);
+    assert.equal(refreshed.algorithmVersion, 4);
+    assert.deepEqual(refreshed.pillowMinutes, owned.pillowMinutes);
+    assert.equal((await api.getSleepSession(sn, nightDate))?.algorithmVersion, 3);
+
+    // 模拟保留期从夜间中途开始。仅剩后半夜时不能把半夜计算结果冒充完整历史。
+    await query('DELETE FROM iot_sleep_epochs WHERE sn = $1 AND epoch_start < $2', [sn, epochAt(75)]);
+    assert.equal((await api.recomputePillowNight(sn, nightDate, 'cis_ip')).algorithmVersion, 3);
+    assert.equal((await api.getWatchSleepSummary(sn, nightDate)).algorithmVersion, 3);
+    await query('DELETE FROM iot_sleep_epochs WHERE sn = $1', [sn]);
+    await api.recomputePillowNight(sn, nightDate, 'cis_ip');
+    const archived = await api.getWatchSleepSummary(sn, nightDate);
+    assert.equal(archived.algorithmVersion, 3);
+    assert.equal(archived.durationMinutes, 1);
+    assert.equal(archived.pillowMinutes, undefined);
+    assert.equal(await api.getOwnedSleepSummary(USER_A, sn, nightDate), null);
+  });
+
   test('latest keeps realtime raw and attaches the last SleepReportNew', async () => {
     await bindBeforeFixtureMessages('14639369CE28', 'CIS IP');
     const sleepPayload = {

@@ -134,6 +134,40 @@ function night(plan: Array<[Kind, number]>): SleepEpoch[] {
 const iso = (i: number) => new Date(T0 + i * EPOCH_MS).toISOString();
 
 describe('气压呼吸分期（cis_ip）', () => {
+  test('安静回枕后续接同一晚，3 分钟离枕、接触证据不足和气囊干扰分别计时', () => {
+    const epochs = night([['empty', 40], ['sleep', 60], ['empty', 6], ['sleep', 60], ['empty', 40]]);
+    // 固件离枕且只有一侧空载。缺少另一侧气压不能确证离枕。
+    epochs[85] = { ...epochOf(85, 'empty'), pLeft: null };
+    epochs[118] = epochOf(118, 'airbag');
+    // 样本充足且固件在枕，但压力与呼吸通道全无，不能推断睡着。
+    epochs[140] = { ...epochs[140]!, pMean: null, pLeft: null, pRight: null,
+      respProm: null, respRate: null, respAmp: null };
+    const { stages, estimate } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
+    assert.equal(estimate.sessions?.length, 1);
+    assert.equal(estimate.sleepStart, iso(40));
+    assert.equal(estimate.sleepEnd, iso(166));
+    assert.equal(estimate.awakenings, 0);
+    for (const p of stages.slice(100, 106)) {
+      assert.deepEqual([p.dataQuality, p.pillowContact, p.sleepStage], ['valid', 'off', 'unknown']);
+    }
+    assert.equal(stages[106]?.pillowContact, 'on');
+    assert.equal(stages[106]?.sleepStage, 'light');
+    assert.equal(stages[85]?.unknownReason, 'contact_uncertain');
+    assert.deepEqual(stages.slice(118, 121).map(p => [p.dataQuality, p.pillowContact, p.unknownReason]),
+      Array.from({ length: 3 }, () => ['valid', 'unknown', 'actuator']));
+    assert.equal(stages[140]?.pillowContact, 'on');
+    assert.equal(stages[140]?.unknownReason, 'stage_uncertain');
+    const m = estimate.pillowMinutes!;
+    assert.equal(m.offPillow, 3);
+    assert.equal(m.indeterminate, 2.5);
+    assert.equal(m.missing, 0);
+    assert.equal(m.awake, 0);
+    assert.equal(m.sleep, 57.5);
+    assert.equal(m.sleep, m.deep + m.light + m.rem + m.unstaged);
+    assert.equal(m.sleep + m.awake + m.offPillow + m.indeterminate + m.missing,
+      (Date.parse(estimate.sleepEnd!) - Date.parse(estimate.sleepStart!)) / 60_000);
+  });
+
   test('助眠气囊动作不算清醒，也不推迟入睡', () => {
     const epochs = night([['empty', 40], ['airbag', 40], ['sleep', 60], ['empty', 60]]);
     const { estimate, stages } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
@@ -163,6 +197,19 @@ describe('气压呼吸分期（cis_ip）', () => {
     const { estimate } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
     assert.equal(estimate.sleepStart, iso(400));
     assert.equal(estimate.durationMinutes, 200);
+  });
+
+  test('超过一小时未能确认在枕，交替离枕和接触未知不能拼接两次睡眠', () => {
+    const epochs = night([['empty', 40], ['sleep', 100], ['empty', 130], ['sleep', 150], ['empty', 40]]);
+    for (let i = 140; i < 270; i++) {
+      if ((i - 140) % 4 === 2) epochs[i]!.pLeft = null;
+    }
+    const { estimate } = classifyPillowNight(epochs);
+    assert.deepEqual(estimate.sessions?.map(s => [s.sleepStart, s.sleepEnd, s.ended]),
+      [[iso(40), iso(140), false], [iso(270), iso(420), true]]);
+    assert.equal(estimate.hasUnresolvedGap, true);
+    assert.equal(estimate.sleepStart, iso(270));
+    assert.equal(estimate.pillowMinutes?.sleep, 75);
   });
 
   test('前半夜规律呼吸 → 深睡；入睡 1h 后不规律但信号在 → REM；不输出固件心率', () => {
@@ -213,5 +260,82 @@ describe('气压呼吸分期（cis_ip）', () => {
     const { method, estimate } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
     assert.equal(method, 'motion');
     assert.equal(estimate.durationMinutes, 30);
+  });
+});
+
+describe('智能枕短缺测续接', () => {
+  test('连续缺测 2 分钟后延续原主会话，缺测格不计睡眠或清醒', () => {
+    const epochs = night([['empty', 20], ['sleep', 80], ['sleep', 4], ['sleep', 100], ['empty', 60]])
+      .map((e, i) => {
+        if (i === 101 || i === 103) return { ...e, quality: 'low' as const, sampleCount: 19 };
+        // Constraint #2: intermittent movement prevents a new onset, but each movement alone does not mark wake.
+        return i >= 110 && i < 204 && (i - 110) % 12 === 0 ? { ...e, motion: 0.12 } : e;
+      })
+      .filter((e) => e.epochStartMs !== T0 + 100 * EPOCH_MS && e.epochStartMs !== T0 + 102 * EPOCH_MS);
+
+    const { estimate, stages } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
+    assert.equal(estimate.sleepStart, iso(20));
+    assert.equal(estimate.sleepEnd, iso(204));
+    assert.equal(estimate.sessions?.length, 1);
+    assert.equal(estimate.durationMinutes, 90);
+    assert.equal(estimate.unknownMinutes, 2);
+    assert.equal(estimate.awakeMinutes, 0);
+    assert.equal(estimate.awakenings, 0);
+    const byTime = new Map(stages.map((point) => [point.epochStartMs, point]));
+    for (let i = 100; i < 104; i += 1) {
+      const p = byTime.get(T0 + i * EPOCH_MS)!;
+      assert.equal(p.pillowContact, 'unknown');
+      assert.equal(p.sleepStage, 'unknown');
+      assert.equal(p.dataQuality, i % 2 ? 'insufficient' : 'missing');
+      assert.equal(p.unknownReason, i % 2 ? 'insufficient_samples' : 'missing_data');
+    }
+    assert.equal(byTime.get(T0 + 104 * EPOCH_MS)?.stage, 'light');
+    assert.equal(estimate.pillowMinutes?.missing, 2);
+    assert.equal(estimate.pillowMinutes?.indeterminate, 0);
+  });
+
+  test('短缺测前未达到入睡窗口，则恢复后仍需独立判定入睡', () => {
+    const epochs = night([['empty', 20], ['sleep', 18], ['sleep', 2], ['sleep', 40], ['empty', 60]])
+      .filter((_, i) => i < 38 || i >= 40);
+    const { estimate } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
+    assert.equal(estimate.sleepStart, iso(40));
+    assert.equal(estimate.durationMinutes, 20);
+    assert.equal(estimate.sessions?.length, 1);
+  });
+
+  test('短缺测后为有效离枕或只有单格直接在枕佐证，则保留不同会话', () => {
+    for (const recovered of ['empty', 'levelOnly'] as const) {
+      const epochs = night([['empty', 20], ['sleep', 80], ['sleep', 2], [recovered, 40], ['sleep', 100], ['empty', 60]])
+        .map((e, i) => i === 102 && recovered === 'levelOnly' ? epochOf(i, 'sleep') : e)
+        .filter((_, i) => i < 100 || i >= 102);
+      const { estimate, stages } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
+      assert.equal(estimate.sessions?.length, 2, recovered);
+      assert.ok(estimate.sleepStart && estimate.sleepStart > iso(100), recovered);
+      if (recovered === 'empty') {
+        assert.equal(estimate.sleepStart, iso(142));
+        assert.equal(estimate.durationMinutes, 50);
+        assert.equal(stages.find((point) => point.epochStartMs === T0 + 102 * EPOCH_MS)?.stage, 'off');
+      }
+    }
+  });
+
+  test('超出短缺测门槛时保留独立会话，其他设备不应用智能枕续接', () => {
+    for (const [source, gap] of [['cis_ip', 5], ['cis_ib', 2], ['cis_iswb', 2]] as const) {
+      const epochs = night([['empty', 20], ['sleep', 80], ['sleep', gap], ['sleep', 100], ['empty', 60]])
+        .filter((_, i) => i < 100 || i >= 100 + gap);
+      const { estimate } = classifyPillowNight(epochs, '2026-09-10', source);
+      assert.equal(estimate.sessions?.length, 2, source);
+      assert.equal(estimate.sleepStart, iso(100 + gap), source);
+      assert.equal(estimate.durationMinutes, 50, source);
+      assert.equal(estimate.hasUnresolvedGap, source === 'cis_ip' ? true : undefined, source);
+    }
+  });
+
+  test('空枕的短缺测不会生成睡眠会话', () => {
+    const epochs = night([['empty', 180]]).filter((_, i) => i < 80 || i >= 83);
+    const { estimate } = classifyPillowNight(epochs, '2026-09-10', 'cis_ip');
+    assert.equal(estimate.sleepStart, null);
+    assert.equal(estimate.durationMinutes, 0);
+    assert.deepEqual(estimate.sessions, []);
   });
 });

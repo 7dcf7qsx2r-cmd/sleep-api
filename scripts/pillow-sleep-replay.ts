@@ -18,7 +18,7 @@ import {
   type SleepEpoch,
   type SleepReportOverlay,
 } from '../src/services/iotSleepEpochMath.js';
-import { classifyPillowNight, type EpochStage } from '../src/services/iotSleepEstimate.js';
+import { classifyPillowNight, type EpochStagePoint, type PillowStage } from '../src/services/iotSleepEstimate.js';
 
 type Row = [number, string, number, Record<string, unknown>];
 
@@ -54,6 +54,13 @@ for (const start of [...groups.keys()].sort((a, b) => a - b)) {
 }
 
 const loc = (ms: number) => new Date(ms + 8 * 3600e3).toISOString().slice(11, 16);
+const clock = (iso: string) => new Date(Date.parse(iso) + 8 * 3600e3).toISOString().slice(11, 19);
+type ChartStage = PillowStage | 'off' | 'missing';
+function chartStage(p: EpochStagePoint): ChartStage {
+  if (p.dataQuality === 'missing' || p.dataQuality === 'insufficient') return 'missing';
+  if (p.pillowContact === 'off') return 'off';
+  return p.sleepStage ?? p.stage;
+}
 const byNight = new Map<string, SleepEpoch[]>();
 for (const e of epochs) {
   const list = byNight.get(e.nightDate);
@@ -88,29 +95,32 @@ if (dumpArg) {
   const day = a!.slice(0, 10);
   const fromMs = Date.parse(`${a}:00+08:00`);
   const toMs = Date.parse(`${day}T${b}:00+08:00`);
-  const list = epochs.filter((e) => e.epochStartMs >= fromMs - 6 * 3600e3 && e.epochStartMs < toMs + 6 * 3600e3);
-  const { stages } = classifyPillowNight(list, list[0]?.nightDate, 'cis_ip');
-  const stageAt = new Map(stages.map((s) => [s.epochStartMs, s.stage]));
-  for (const e of list.filter((x) => x.epochStartMs >= fromMs && x.epochStartMs < toMs)) {
-    console.log(
-      `${new Date(e.epochStartMs + 8 * 3600e3).toISOString().slice(11, 19)} fw=${e.inBedRatio.toFixed(1)} act=${e.actuating} ` +
-        `mot=${e.motion.toFixed(3)} p=${e.pMean?.toFixed(0)} rr=${e.respRate?.toFixed(1)} prom=${e.respProm?.toFixed(1)} amp=${e.respAmp?.toFixed(1)} → ${stageAt.get(e.epochStartMs)}`,
-    );
+  for (const [night, list] of byNight) {
+    if (!list.length || list[0]!.epochStartMs >= toMs || list[list.length - 1]!.epochStartMs < fromMs) continue;
+    const { stages } = classifyPillowNight(list, night, 'cis_ip');
+    const epochAt = new Map(list.map(e => [e.epochStartMs, e]));
+    for (const p of stages.filter(x => x.epochStartMs >= fromMs && x.epochStartMs < toMs)) {
+      const e = epochAt.get(p.epochStartMs);
+      const signal = e ? `fw=${e.inBedRatio.toFixed(1)} act=${e.actuating} mot=${e.motion.toFixed(3)} p=${e.pMean?.toFixed(0)} rr=${e.respRate?.toFixed(1)} prom=${e.respProm?.toFixed(1)} amp=${e.respAmp?.toFixed(1)}` : 'samples=0';
+      console.log(`${clock(new Date(p.epochStartMs).toISOString())} ${signal} → ${chartStage(p)} (${p.unknownReason ?? p.pillowContact ?? '-'})`);
+    }
   }
   process.exit(0);
 }
 
-const SYM: Record<EpochStage, string> = { off: ' ', wake: 'W', light: '-', deep: '█', rem: 'R', unknown: 'A' };
+const SYM: Record<ChartStage, string> = { off: 'O', wake: 'W', light: '-', deep: '█', rem: 'R', asleep_unstaged: 'S', missing: '?', unknown: '~' };
 
 for (const [night, list] of [...byNight.entries()].sort()) {
   const { estimate, stages } = classifyPillowNight(list, night, 'cis_ip');
+  const m = estimate.pillowMinutes;
   const inBedMin = list.filter((e) => e.inBedRatio >= 0.8).length / 2;
   if (inBedMin < 30 && !estimate.durationMinutes) continue;
   console.log(`\n== ${night}  固件在枕 ${inBedMin} 分钟`);
   console.log(
-    `入睡 ${estimate.sleepStart ? loc(Date.parse(estimate.sleepStart)) : '--'}  起床 ${estimate.sleepEnd ? loc(Date.parse(estimate.sleepEnd)) : '--'}  ` +
-      `睡眠 ${estimate.durationMinutes}m  深 ${estimate.deepMinutes}  浅 ${estimate.lightMinutes}  REM ${estimate.remMinutes}  ` +
-      `醒 ${estimate.awakeMinutes}m/${estimate.awakenings}次  呼吸 ${estimate.avgBreathRate?.toFixed(1) ?? '--'}  置信 ${estimate.confidence}`,
+    `主睡眠 ${estimate.sleepStart ? clock(estimate.sleepStart) : '--'}–${estimate.sleepEnd ? clock(estimate.sleepEnd) : '--'}  ` +
+      `睡眠 ${m?.sleep ?? estimate.durationMinutes}m  深 ${m?.deep ?? estimate.deepMinutes}  浅 ${m?.light ?? estimate.lightMinutes}  REM ${m?.rem ?? estimate.remMinutes}  ` +
+      (m ? `已睡未分期 ${m.unstaged}  离枕 ${m.offPillow}  缺测 ${m.missing}  无法判定 ${m.indeterminate}  ` : '') +
+      `醒 ${m?.awake ?? estimate.awakeMinutes}m/${estimate.awakenings}次  呼吸 ${estimate.avgBreathRate?.toFixed(1) ?? '--'}  置信 ${estimate.confidence}`,
   );
   if (wantStats) {
     const asleep = new Set(stages.filter((s) => ['light', 'deep', 'rem'].includes(s.stage)).map((s) => s.epochStartMs));
@@ -125,24 +135,24 @@ for (const [night, list] of [...byNight.entries()].sort()) {
     console.log(`  睡眠中 呼吸率波动(±4epoch std) p25/p50/p75/p90: ${[0.25, 0.5, 0.75, 0.9].map((p) => pct(rsd, p).toFixed(2)).join('/')}`);
     console.log(`  睡眠中 prom p25/p50/p75/p90: ${[0.25, 0.5, 0.75, 0.9].map((p) => pct(proms, p).toFixed(0)).join('/')}  amp p25/p50/p75: ${[0.25, 0.5, 0.75].map((p) => pct(amps, p).toFixed(1)).join('/')}`);
   }
-  const first = stages.findIndex((s) => s.stage !== 'off');
-  let last = -1;
-  for (let i = stages.length - 1; i >= 0; i -= 1) if (stages[i]!.stage !== 'off') { last = i; break; }
-  if (first < 0) continue;
-  // 每字符 = 1 分钟（2 个 epoch，取更「醒」的那个）
-  const rank: EpochStage[] = ['off', 'wake', 'unknown', 'rem', 'light', 'deep'];
+  if (!estimate.sleepStart || !estimate.sleepEnd) continue;
+  const from = Date.parse(estimate.sleepStart);
+  const to = Date.parse(estimate.sleepEnd);
+  const stageAt = new Map(stages.map(p => [p.epochStartMs, chartStage(p)]));
+  // 主会话内每字符最多合并两格，缺测与无法判定优先显示。
+  const rank: ChartStage[] = ['missing', 'off', 'unknown', 'wake', 'rem', 'asleep_unstaged', 'light', 'deep'];
   let line = '';
-  let lineStart = stages[first]!.epochStartMs;
-  for (let i = first; i <= last; i += 2) {
-    const a = stages[i]!.stage;
-    const b = stages[i + 1]?.stage ?? a;
+  let lineStart = from;
+  for (let t = from; t < to; t += EPOCH_MS * 2) {
+    const a = stageAt.get(t) ?? 'missing';
+    const b = t + EPOCH_MS < to ? stageAt.get(t + EPOCH_MS) ?? 'missing' : a;
     line += SYM[rank.indexOf(a) <= rank.indexOf(b) ? a : b];
     if (line.length === 60) {
       console.log(`${loc(lineStart)} ${line}`);
       line = '';
-      lineStart = stages[i + 2]?.epochStartMs ?? lineStart;
+      lineStart = t + EPOCH_MS * 2;
     }
   }
   if (line) console.log(`${loc(lineStart)} ${line}`);
 }
-console.log(`\n图例：█深睡 -浅睡 R REM  W清醒  A气囊动作  空白离枕；每字符 1 分钟；epoch ${EPOCH_MS / 1000}s`);
+console.log(`\n图例：█深睡 -浅睡 R REM S已睡未分期 W清醒 O离枕 ?缺测 ~无法判定；每字符合并最多 2 个 ${EPOCH_MS / 1000}s 格`);

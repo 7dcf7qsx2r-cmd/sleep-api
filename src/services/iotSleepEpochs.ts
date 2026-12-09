@@ -22,7 +22,9 @@ import {
 import {
   classifyPillowNight,
   estimatePillowSleep,
+  IOT_SLEEP_ALGORITHM_VERSION,
   type EpochStage,
+  type EpochStagePoint,
   type PillowSleepEstimate,
 } from './iotSleepEstimate.js';
 import { computeSleepDepthSeries } from './iotSleepDepth.js';
@@ -320,11 +322,27 @@ export async function recomputePillowNight(
   nightDate: string,
   productKey?: SleepProductKey,
 ): Promise<PillowSleepEstimate> {
-  const pk = productKey ?? await resolveProductKey(sn);
-  const epochs = await listSleepEpochs(sn, nightDate);
-  const estimate = estimatePillowSleep(epochs, nightDate, pk);
-  await upsertSession(sn, pk, estimate);
-  return estimate;
+  const session = await computeAvailableSession(sn, nightDate, await getSleepSession(sn, nightDate), productKey);
+  if (session.recomputed) await upsertSession(sn, session.result.source, session.result);
+  return session.result;
+}
+
+async function computeAvailableSession(sn: string, nightDate: string, cached: PillowSleepSession | null,
+  productKey?: SleepProductKey): Promise<{ result: PillowSleepSession; recomputed: boolean }> {
+  const rows = await listSleepEpochs(sn, nightDate);
+  if (cached && !rows.length) return { result: cached, recomputed: false };
+  // #3 原始格的保留期可以从一晚中途截断。重算必须覆盖所有已记录会话，包括午睡。
+  if (cached?.productKey === PILLOW_PRODUCT_KEY) {
+    const previous = [cached, ...(cached.sessions ?? [])];
+    const first = rows[0]!.epochStartMs;
+    const end = rows[rows.length - 1]!.epochStartMs + EPOCH_MS;
+    if (previous.some(s => (s.sleepStart && first > Date.parse(s.sleepStart)) ||
+      (s.sleepEnd && end < Date.parse(s.sleepEnd)))) return { result: cached, recomputed: false };
+  }
+  const key = productKey ?? rows[0]?.productKey;
+  const pk = isSleepProductKey(key) ? key : await resolveProductKey(sn);
+  const estimate = estimatePillowSleep(rows, nightDate, pk);
+  return { result: { sn, productKey: pk, computedAt: new Date().toISOString(), ...estimate }, recomputed: rows.length > 0 };
 }
 
 export async function purgeExpiredSleepEpochs(): Promise<void> {
@@ -543,8 +561,9 @@ export async function getSleepSession(sn: string, nightDate: string): Promise<Pi
 export function serializeSleepEpoch(
   row: SleepEpochRow,
   depth: number | null = null,
-  stage: EpochStage | null = null,
+  classification: EpochStage | EpochStagePoint | null = null,
 ) {
+  const point = typeof classification === 'object' ? classification : null;
   return {
     sn: row.sn,
     productKey: row.productKey,
@@ -568,8 +587,14 @@ export function serializeSleepEpoch(
     respProm: round1(row.respProm ?? null),
     /** 睡眠深度指数 0–100（夜内自归一化，低置信）；null=离床/信号不足 */
     sleepDepth: depth,
-    /** 逐 epoch 分期（估算）：off 离枕 / wake / light / deep / rem / unknown 气囊动作 */
-    stage,
+    /** 逐 epoch 分期（估算）：off 离枕 / wake / light / deep / rem / unknown 无法判定 */
+    stage: typeof classification === 'string' ? classification : point?.stage ?? null,
+    ...(point?.dataQuality == null ? {} : {
+      dataQuality: point.dataQuality,
+      pillowContact: point.pillowContact,
+      sleepStage: point.sleepStage,
+      unknownReason: point.unknownReason,
+    }),
   };
 }
 
@@ -580,14 +605,16 @@ export function serializeSleepEpoch(
 export function serializeSleepEpochsWithDepth(rows: SleepEpochRow[]) {
   if (!rows.length) return [];
   const productKey = isSleepProductKey(rows[0]!.productKey) ? rows[0]!.productKey : PILLOW_PRODUCT_KEY;
-  const { stages, method } = classifyPillowNight(rows, rows[0]!.nightDate, productKey);
-  const stageByStart = new Map(stages.map((s) => [s.epochStartMs, s.stage]));
+  const { stages } = classifyPillowNight(rows, rows[0]!.nightDate, productKey);
+  const stageByStart = new Map(stages.map((s) => [s.epochStartMs, s]));
   const depthByStart = new Map<number, number | null>();
-  if (method !== 'respiration') {
+  // 智能枕无可用呼吸特征时只能估算睡眠，固件占位心率不用于推导深度。
+  if (productKey !== PILLOW_PRODUCT_KEY) {
     for (const p of computeSleepDepthSeries(rows)) depthByStart.set(p.epochStartMs, p.depth);
   }
+  // 只返回实有采样行。主会话内完全缺报的 30 秒格由消费者按时间轴标为 missing。
   return rows.map((row) =>
-    serializeSleepEpoch(row, depthByStart.get(row.epochStartMs) ?? null, stageByStart.get(row.epochStartMs) ?? null),
+    serializeSleepEpoch(row, depthByStart.get(row.epochStartMs) ?? null, stageByStart.get(row.epochStartMs)),
   );
 }
 
@@ -596,6 +623,9 @@ function sleepEvidence(session: PillowSleepEstimate) {
     algorithmVersion: session.algorithmVersion,
     coverage: session.coverage,
     observedMinutes: session.observedMinutes,
+    unknownMinutes: session.unknownMinutes,
+    hasUnresolvedGap: session.hasUnresolvedGap,
+    pillowMinutes: session.pillowMinutes,
     principalSessionId: session.principalSessionId,
     sessions: session.sessions,
     stageAvailability: session.stageAvailability,
@@ -676,15 +706,13 @@ export async function getWatchSleepEpochs(sn: string, nightDate: string) {
 
 export async function getWatchSleepSummary(sn: string, nightDate: string) {
   const id = requireSn(sn);
-  let session = await getSleepSession(id, nightDate);
-  if (!session) {
-    const estimate = await recomputePillowNight(id, nightDate);
-    session = {
-      sn: id,
-      productKey: estimate.source,
-      computedAt: new Date().toISOString(),
-      ...estimate,
-    };
+  const cached = await getSleepSession(id, nightDate);
+  if (cached && (cached.productKey !== PILLOW_PRODUCT_KEY ||
+      (cached.algorithmVersion ?? 0) >= IOT_SLEEP_ALGORITHM_VERSION)) {
+    return serializeSleepSession(cached);
   }
-  return serializeSleepSession(session);
+
+  // 监控页只读。后台聚合负责写缓存，避免两者竞写时旧快照覆盖刚到的数据。
+  const { result } = await computeAvailableSession(id, nightDate, cached);
+  return serializeSleepSession(result);
 }
