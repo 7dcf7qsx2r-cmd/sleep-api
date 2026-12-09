@@ -1,0 +1,41 @@
+tests/companion-semantic-plan.test.ts
+  0a716f8840af18bc 1-201
+src/domain/ontology/catalog.ts
+  0a716f8840af18bc 1-49
+.env.example
+  0a716f8840af18bc 21-23
+src/services/companionSemanticPlan.ts
+  0a716f8840af18bc 1-165
+tests/ontology-catalog.test.ts
+  0a716f8840af18bc 1-40
+src/routes/admin/index.ts
+  0a716f8840af18bc 15,33
+src/modules/admin/settings.service.ts
+  0a716f8840af18bc 11
+src/routes/admin/ontology.ts
+  0a716f8840af18bc 1-13
+scripts/export-ontology-client.ts
+  0a716f8840af18bc 1-27
+src/config.ts
+  0a716f8840af18bc 40-42,58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.6",
+  "base_commit_sha": "61faa6d9a96c2d9f0a357effe88c09c5bee292a2",
+  "prompts": {
+    "0a716f8840af18bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-23T18-04-58-01a1d39f-ea4c-7b52-ab74-41d78e062092_01a207dd-af08-76f0-8a9c-771110acd80d",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 505,
+      "total_deletions": 0,
+      "accepted_lines": 505,
+      "overriden_lines": 0
+    }
+  }
+}
