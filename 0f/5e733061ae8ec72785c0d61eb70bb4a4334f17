@@ -1,0 +1,68 @@
+src/services/iotSleepEstimate.ts
+  0a716f8840af18bc 11,89-90,94-101,120-124,141-144,222,224,227,229-249,251,305,307-308,314,331,345-348,396-397,407,411,413,416-417,423-431,436-438,447,458,473,508,540,544-549,551-573,576-580,583-585,587-592,594-597,602-611,613-617,620-628,630-631,635-638,640,642,644,646-647,649-651,654-655,657-666,668-671,673,675-687,689-715,717-718,720-722,735-736,744-762,764,768,771,773,780,782-788,791-793,795
+tests/iot-sleep-respiration.test.ts
+  4a86b17a4517f5d0 202-214
+src/services/iotSleepEpochs.ts
+  7b8a31b04c6d465a 25,27,592-597,608-609,611-612,615,617,626-628,709-712,714
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.3",
+  "base_commit_sha": "0f5e733061ae8ec72785c0d61eb70bb4a4334f17",
+  "prompts": {
+    "0a716f8840af18bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-23T18-04-58-01a1d39f-ea4c-7b52-ab74-41d78e062092_01a207dd-af08-76f0-8a9c-771110acd80d",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 540,
+      "total_deletions": 625,
+      "accepted_lines": 529,
+      "overriden_lines": 12
+    },
+    "4a86b17a4517f5d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-09T15-32-28-01a259b7-d205-7840-9a24-e58917ffab95",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 13,
+      "total_deletions": 0,
+      "accepted_lines": 13,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.gz.cvte.cn/cas/0cd619a29d0e39a335b734697a9d00234dcc8419ed464b61cb647453e404eae9"
+    },
+    "7b8a31b04c6d465a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-09T15-09-29-01a259a2-c664-7730-a504-8097e1f15b04",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 30,
+      "total_deletions": 15,
+      "accepted_lines": 17,
+      "overriden_lines": 4
+    },
+    "e206bec1d0f02687": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "399e239c-6865-409b-8b68-c76142fc82ca",
+        "model": "grok-4.7"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 752,
+      "total_deletions": 35,
+      "accepted_lines": 599,
+      "overriden_lines": 100,
+      "messages_url": "https://gitai.gz.cvte.cn/cas/ecb64d74939b729e14b6e36f47f7d2ebc1c45ce7374cde250ad4cf564c1430b1"
+    }
+  }
+}
