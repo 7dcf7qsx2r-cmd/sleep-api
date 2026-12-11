@@ -1,0 +1,30 @@
+tests/radar-push.test.ts
+  0a716f8840af18bc 167-168
+src/services/radar.ts
+  0a716f8840af18bc 260-263,278,280-288,292
+src/db/radarSchema.ts
+  0a716f8840af18bc 99-107
+tests/iot-reporting-policy-engine.test.ts
+  0a716f8840af18bc 1-49,52-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.5",
+  "base_commit_sha": "6ec3e5a15cc00abad4f63a276620cc8d5946850e",
+  "prompts": {
+    "0a716f8840af18bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-23T18-04-58-01a1d39f-ea4c-7b52-ab74-41d78e062092_01a207dd-af08-76f0-8a9c-771110acd80d",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 191,
+      "total_deletions": 2,
+      "accepted_lines": 191,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.gz.cvte.cn/cas/e907c419e64f4076a73a93820d3c0eed0834621be755c3e806eaa497ba41dee6"
+    }
+  }
+}
