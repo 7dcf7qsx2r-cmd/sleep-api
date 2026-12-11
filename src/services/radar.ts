@@ -1,6 +1,47 @@
 import { query, type SqlQuery } from '../db/client.js';
 import { config } from '../config.js';
 
+export type RadarVendorType = 'unknown' | 'radar' | 'thin_mattress';
+export interface RadarVendorIdentity {
+  iot_sn: string;
+  device_type: RadarVendorType;
+}
+
+export async function resolveRadarVendorIdentity(
+  mac: string, serial: string, deviceType: RadarVendorType, q: SqlQuery = query,
+): Promise<RadarVendorIdentity | null> {
+  async function readIdentity() {
+    const { rows } = await q<RadarVendorIdentity>(
+      'SELECT iot_sn, device_type FROM radar_vendor_identity WHERE mac = $1', [mac],
+    );
+    return rows[0] ?? null;
+  }
+  let identity = await readIdentity();
+  if (!identity) {
+    for (const sn of new Set([serial, mac])) {
+      const { rows } = await q<RadarVendorIdentity>(
+        `INSERT INTO radar_vendor_identity (mac, iot_sn, device_type, classified_at)
+         VALUES ($1, $2, $3, CASE WHEN $3 = 'unknown' THEN NULL ELSE NOW() END)
+         ON CONFLICT DO NOTHING RETURNING iot_sn, device_type`,
+        [mac, sn, deviceType],
+      );
+      identity = rows[0] ?? await readIdentity();
+      if (identity) break;
+    }
+  }
+  if (!identity) return null;
+  if (deviceType === 'unknown') return identity;
+  if (identity.device_type === 'unknown') {
+    const { rows } = await q<RadarVendorIdentity>(
+      `UPDATE radar_vendor_identity SET device_type = $2, classified_at = NOW()
+       WHERE mac = $1 AND device_type = 'unknown' RETURNING iot_sn, device_type`,
+      [mac, deviceType],
+    );
+    identity = rows[0] ?? await readIdentity();
+  }
+  return identity?.device_type === deviceType ? identity : null;
+}
+
 export function normalizeRadarMac(mac: string): string {
   return mac.replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
 }
@@ -70,8 +111,9 @@ export function parseRadarTimestamp(value?: string, legacyOffset = config.radarV
   return Number.isFinite(parsed.getTime()) && parsed.getTime() <= now + 5 * 60_000 ? parsed : null;
 }
 
-export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<number> {
-  let stored = 0;
+/** The acceptance CTE is shared by latest, aggregates, and the caller's mirror work (constraints #1, #3, #5). */
+export async function ingestRadarRealtime<T extends RadarRealtimeInput>(items: T[]): Promise<T[]> {
+  const accepted: T[] = [];
   for (const item of items) {
     const mac = normalizeRadarMac(item.mac);
     if (!/^[0-9A-F]{12}$/.test(mac)) continue;
@@ -79,10 +121,24 @@ export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<numbe
     if (side !== 1 && side !== 2) continue;
     const sourceAt = parseRadarTimestamp(item.timeStamp);
 
-    await query(
-      `INSERT INTO radar_realtime_latest (
+    const bucket = sourceAt && new Date(Math.floor(sourceAt.getTime() / RADAR_SERIES_BUCKET_MS) * RADAR_SERIES_BUCKET_MS);
+    const bed = radarBedState(item.isbed);
+    const hr = bed === 'in' && item.heartRate && item.heartRate > 0 ? item.heartRate : null;
+    const rr = bed === 'in' && item.respiratoryRate && item.respiratoryRate > 0 ? item.respiratoryRate : null;
+    const { rows } = await query<{ accepted: boolean }>(
+      `WITH fingerprint AS (
+         SELECT md5(jsonb_build_array($3::int, $4::int, $5::int, $6::int, $7::int, $8::int,
+           $10::jsonb - ARRAY['mac','sn','radarNumber','timeStamp']::text[])::text) AS value
+       ), claimed AS (
+         INSERT INTO radar_realtime_dedupe (mac, radar_number, source_at, fingerprint)
+         SELECT $1, $2, $9::timestamptz, value FROM fingerprint WHERE $9 IS NOT NULL
+         ON CONFLICT DO NOTHING RETURNING 1
+       ), fresh AS (
+         SELECT 1 FROM claimed UNION ALL SELECT 1 WHERE $9 IS NULL
+       ), latest AS (
+        INSERT INTO radar_realtime_latest (
         mac, radar_number, heart_rate, respiratory_rate, isbed, signal, alarm_type, online, time_stamp, raw_json, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
+      ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW() FROM fresh
       ON CONFLICT (mac, radar_number) DO UPDATE SET
         heart_rate = EXCLUDED.heart_rate,
         respiratory_rate = EXCLUDED.respiratory_rate,
@@ -94,7 +150,25 @@ export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<numbe
         raw_json = EXCLUDED.raw_json,
         updated_at = NOW()
       WHERE EXCLUDED.time_stamp IS NOT NULL
-        AND (radar_realtime_latest.time_stamp IS NULL OR EXCLUDED.time_stamp > radar_realtime_latest.time_stamp)`,
+        AND (radar_realtime_latest.time_stamp IS NULL OR EXCLUDED.time_stamp > radar_realtime_latest.time_stamp)
+       ), series AS (
+        INSERT INTO radar_realtime_series (
+          mac, radar_number, bucket_at, samples, in_bed_samples, unknown_samples,
+          hr_n, hr_sum, hr_sq, rr_n, rr_sum, rr_sq
+        ) SELECT $1, $2, $11::timestamptz, 1, $12, $13, $14, $15, $16, $17, $18, $19
+          FROM fresh WHERE $11 IS NOT NULL
+        ON CONFLICT (mac, radar_number, bucket_at) DO UPDATE SET
+          samples = radar_realtime_series.samples + 1,
+          in_bed_samples = radar_realtime_series.in_bed_samples + EXCLUDED.in_bed_samples,
+          unknown_samples = radar_realtime_series.unknown_samples + EXCLUDED.unknown_samples,
+          hr_n = radar_realtime_series.hr_n + EXCLUDED.hr_n,
+          hr_sum = radar_realtime_series.hr_sum + EXCLUDED.hr_sum,
+          hr_sq = radar_realtime_series.hr_sq + EXCLUDED.hr_sq,
+          rr_n = radar_realtime_series.rr_n + EXCLUDED.rr_n,
+          rr_sum = radar_realtime_series.rr_sum + EXCLUDED.rr_sum,
+          rr_sq = radar_realtime_series.rr_sq + EXCLUDED.rr_sq
+       )
+       SELECT EXISTS(SELECT 1 FROM fresh) AS accepted`,
       [
         mac,
         side,
@@ -106,12 +180,19 @@ export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<numbe
         item.online ?? null,
         sourceAt,
         JSON.stringify(item.raw ?? {}),
+        bucket,
+        bed === 'in' ? 1 : 0, bed === 'unknown' ? 1 : 0,
+        hr == null ? 0 : 1, hr ?? 0, hr == null ? 0 : hr * hr,
+        rr == null ? 0 : 1, rr ?? 0, rr == null ? 0 : rr * rr,
       ],
     );
-    if (sourceAt) await appendRealtimeSeries(mac, side, sourceAt, item);
-    stored++;
+    if (rows[0]?.accepted) accepted.push(item);
   }
-  return stored;
+  return accepted;
+}
+
+export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<number> {
+  return (await ingestRadarRealtime(items)).length;
 }
 
 export const RADAR_SERIES_BUCKET_MS = 30_000;
@@ -122,39 +203,6 @@ function radarBedState(isbed: number | undefined): 'in' | 'out' | 'unknown' {
   if (isbed === 1) return 'in';
   if (isbed === 0) return 'out';
   return 'unknown';
-}
-
-async function appendRealtimeSeries(mac: string, side: number, at: Date, item: RadarRealtimeInput): Promise<void> {
-  const bucket = new Date(Math.floor(at.getTime() / RADAR_SERIES_BUCKET_MS) * RADAR_SERIES_BUCKET_MS);
-  const bed = radarBedState(item.isbed);
-  const hr = bed === 'in' && item.heartRate && item.heartRate > 0 ? item.heartRate : null;
-  const rr = bed === 'in' && item.respiratoryRate && item.respiratoryRate > 0 ? item.respiratoryRate : null;
-  try {
-    await query(
-      `INSERT INTO radar_realtime_series (
-         mac, radar_number, bucket_at, samples, in_bed_samples, unknown_samples,
-         hr_n, hr_sum, hr_sq, rr_n, rr_sum, rr_sq
-       ) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11)
-       ON CONFLICT (mac, radar_number, bucket_at) DO UPDATE SET
-         samples = radar_realtime_series.samples + 1,
-         in_bed_samples = radar_realtime_series.in_bed_samples + EXCLUDED.in_bed_samples,
-         unknown_samples = radar_realtime_series.unknown_samples + EXCLUDED.unknown_samples,
-         hr_n = radar_realtime_series.hr_n + EXCLUDED.hr_n,
-         hr_sum = radar_realtime_series.hr_sum + EXCLUDED.hr_sum,
-         hr_sq = radar_realtime_series.hr_sq + EXCLUDED.hr_sq,
-         rr_n = radar_realtime_series.rr_n + EXCLUDED.rr_n,
-         rr_sum = radar_realtime_series.rr_sum + EXCLUDED.rr_sum,
-         rr_sq = radar_realtime_series.rr_sq + EXCLUDED.rr_sq`,
-      [
-        mac, side, bucket,
-        bed === 'in' ? 1 : 0, bed === 'unknown' ? 1 : 0,
-        hr == null ? 0 : 1, hr ?? 0, hr == null ? 0 : hr * hr,
-        rr == null ? 0 : 1, rr ?? 0, rr == null ? 0 : rr * rr,
-      ],
-    );
-  } catch (err) {
-    console.warn('[radar] series append failed', err instanceof Error ? err.message : err);
-  }
 }
 
 export interface RadarSeriesEpoch {
@@ -205,6 +253,14 @@ export async function listRealtimeSeries(mac: string, fromMs: number, toMs: numb
 }
 
 export async function purgeExpiredRadarSeries(): Promise<number> {
+  await query(
+    `DELETE FROM radar_realtime_dedupe WHERE seen_at < NOW() - ($1::text || ' days')::interval`,
+    [String(RADAR_SERIES_TTL_DAYS)],
+  );
+  await query(
+    `DELETE FROM radar_report_dedupe WHERE seen_at < NOW() - ($1::text || ' days')::interval`,
+    [String(RADAR_SERIES_TTL_DAYS)],
+  );
   const res = await query(
     `DELETE FROM radar_realtime_series WHERE bucket_at < NOW() - ($1::text || ' days')::interval`,
     [String(RADAR_SERIES_TTL_DAYS)],
@@ -212,21 +268,29 @@ export async function purgeExpiredRadarSeries(): Promise<number> {
   return res.rowCount ?? 0;
 }
 
-export async function upsertReports(items: RadarReportInput[]): Promise<number> {
-  let stored = 0;
+export async function ingestRadarReports<T extends RadarReportInput>(items: T[]): Promise<T[]> {
+  const accepted: T[] = [];
   for (const item of items) {
     const mac = normalizeRadarMac(item.mac);
-    if (!mac || !item.sleep_id) continue;
+    const side = item.radar_number ?? 1;
+    if (!/^[0-9A-F]{12}$/.test(mac) || (side !== 1 && side !== 2) || !item.sleep_id) continue;
 
-    await query(
-      `INSERT INTO radar_sleep_reports (
+    // A previously accepted version can arrive after a correction. Skip that replay during the retry window (constraint #5).
+    const result = await query(
+      `WITH claimed AS (
+        INSERT INTO radar_report_dedupe (mac, radar_number, sleep_id, fingerprint)
+        SELECT $2, $17, $1, md5(jsonb_build_array($3::int,$4::int,$5::int,$6::int,$7::int,$8::int,$9::int,
+          extract(epoch FROM $10::timestamptz), extract(epoch FROM $11::timestamptz),
+          $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb,
+          $16::jsonb - ARRAY['mac','sn','radar_number','sleep_id','sdate','edate']::text[])::text)
+        ON CONFLICT DO NOTHING RETURNING 1
+      )
+      INSERT INTO radar_sleep_reports (
         sleep_id, mac, inbed_time, outbed_time, deep_sleeptime, light_sleeptime, rem_time, wake_time,
         sleep_score, sdate, edate, assess_json, heartlist_json, resplist_json, datelist_json, raw_json,
         radar_number
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-      ON CONFLICT (sleep_id) DO UPDATE SET
-        mac = EXCLUDED.mac,
-        radar_number = EXCLUDED.radar_number,
+      ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17 FROM claimed
+      ON CONFLICT (mac, radar_number, sleep_id) DO UPDATE SET
         inbed_time = EXCLUDED.inbed_time,
         outbed_time = EXCLUDED.outbed_time,
         deep_sleeptime = EXCLUDED.deep_sleeptime,
@@ -240,7 +304,15 @@ export async function upsertReports(items: RadarReportInput[]): Promise<number> 
         heartlist_json = EXCLUDED.heartlist_json,
         resplist_json = EXCLUDED.resplist_json,
         datelist_json = EXCLUDED.datelist_json,
-        raw_json = EXCLUDED.raw_json`,
+        raw_json = EXCLUDED.raw_json
+      WHERE (radar_sleep_reports.inbed_time, radar_sleep_reports.outbed_time,
+        radar_sleep_reports.deep_sleeptime, radar_sleep_reports.light_sleeptime, radar_sleep_reports.rem_time,
+        radar_sleep_reports.wake_time, radar_sleep_reports.sleep_score, radar_sleep_reports.sdate, radar_sleep_reports.edate,
+        radar_sleep_reports.assess_json, radar_sleep_reports.heartlist_json, radar_sleep_reports.resplist_json,
+        radar_sleep_reports.datelist_json, radar_sleep_reports.raw_json)
+      IS DISTINCT FROM (EXCLUDED.inbed_time, EXCLUDED.outbed_time, EXCLUDED.deep_sleeptime, EXCLUDED.light_sleeptime,
+        EXCLUDED.rem_time, EXCLUDED.wake_time, EXCLUDED.sleep_score, EXCLUDED.sdate, EXCLUDED.edate,
+        EXCLUDED.assess_json, EXCLUDED.heartlist_json, EXCLUDED.resplist_json, EXCLUDED.datelist_json, EXCLUDED.raw_json)`,
       [
         item.sleep_id,
         mac,
@@ -258,12 +330,16 @@ export async function upsertReports(items: RadarReportInput[]): Promise<number> 
         JSON.stringify(item.resplist ?? null),
         JSON.stringify(item.datelist ?? null),
         JSON.stringify(item.raw ?? {}),
-        normalizeRadarNumber(item.radar_number),
+        side,
       ],
     );
-    stored++;
+    if (result.rowCount) accepted.push(item);
   }
-  return stored;
+  return accepted;
+}
+
+export async function upsertReports(items: RadarReportInput[]): Promise<number> {
+  return (await ingestRadarReports(items)).length;
 }
 
 interface RealtimeRow {

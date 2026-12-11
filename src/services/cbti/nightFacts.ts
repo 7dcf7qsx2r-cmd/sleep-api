@@ -138,16 +138,27 @@ async function sourceDiagnostics(devices: FactDevice[], from: string, to: string
       `SELECT sn, product_key, night_date FROM iot_sleep_sessions WHERE sn = ANY($1::text[]) AND night_date >= $2 AND night_date <= $3`,
       [[...new Set(iot.map((device) => device.id))], from, to]);
     // 现有 CIS 摘要只有睡眠边界/区间内部覆盖，缺乏整夜卧床边界证明，不能直接准入。
-    for (const row of rows) for (const device of iot.filter((device) => device.id === row.sn && device.kind === row.product_key)) add(toDateOnly(row.night_date)!, device);
+    for (const row of rows) {
+      const night = toDateOnly(row.night_date);
+      if (!night) continue;
+      const windowStart = Date.parse(`${addCivilDays(night, -1)}T12:00:00+08:00`);
+      for (const device of iot) {
+        if (device.id === row.sn && device.kind === row.product_key && Date.parse(device.boundAt ?? '') <= windowStart - 90_000) {
+          add(night, device);
+        }
+      }
+    }
   }
   const radars = devices.filter((device) => device.kind === 'radar');
   if (radars.length) {
-    const { rows } = await q<{ mac: string; radar_number: number; night_date: Date | string }>(
-      `SELECT mac, radar_number, (edate AT TIME ZONE 'Asia/Shanghai')::date AS night_date FROM radar_sleep_reports
+    const { rows } = await q<{ mac: string; radar_number: number; night_date: Date | string; sdate: Date | null }>(
+      `SELECT mac, radar_number, sdate, (edate AT TIME ZONE 'Asia/Shanghai')::date AS night_date FROM radar_sleep_reports
        WHERE mac = ANY($1::text[]) AND (edate AT TIME ZONE 'Asia/Shanghai')::date >= $2 AND (edate AT TIME ZONE 'Asia/Shanghai')::date <= $3`,
       [[...new Set(radars.map((device) => device.id))], from, to]);
     // 正式报告原始字段未完成厂家语义/覆盖率核验；不把空值转换为零或将睡眠起止当成卧床。
-    for (const row of rows) for (const device of radars.filter((device) => device.id === row.mac && (device.radarNumber ?? 1) === row.radar_number)) add(toDateOnly(row.night_date)!, device);
+    for (const row of rows) for (const device of radars.filter((device) => device.id === row.mac &&
+      (device.radarNumber ?? 1) === row.radar_number && row.sdate != null &&
+      Number(new Date(row.sdate)) >= Date.parse(device.boundAt ?? ''))) add(toDateOnly(row.night_date)!, device);
   }
   return byNight;
 }

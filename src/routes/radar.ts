@@ -7,14 +7,15 @@ import {
   findRadarBinding,
   getLatestRealtime,
   getSleepReport,
+  ingestRadarRealtime,
+  ingestRadarReports,
   listOwnedRadarDevices,
   listSleepReports,
-  upsertRealtime,
-  upsertReports,
   type RadarRealtimeInput,
   type RadarReportInput,
+  type RadarVendorType,
 } from '../services/radar.js';
-import { forwardRadarUploads } from '../services/radarMqtt.js';
+import { forwardRadarUploads, identifyRadarUploads } from '../services/radarMqtt.js';
 
 export const radarRoutes = new Hono<{ Variables: AuthVariables }>();
 
@@ -57,12 +58,19 @@ function bindingForRequest(c: RadarContext) {
   return findRadarBinding(auth.sub, mac, Number(radar));
 }
 
+function callbackSide(value: unknown): 1 | 2 | null {
+  if (value == null || value === 1 || value === '1') return 1;
+  if (value === 2 || value === '2') return 2;
+  return null;
+}
+
 function mapRealtimeItem(raw: Record<string, unknown>): RadarRealtimeInput | null {
   const mac = typeof raw.mac === 'string' ? raw.mac : '';
-  if (!mac) return null;
+  const radarNumber = callbackSide(raw.radarNumber);
+  if (!mac || radarNumber == null) return null;
   return {
     mac,
-    radarNumber: typeof raw.radarNumber === 'number' ? raw.radarNumber : undefined,
+    radarNumber,
     heartRate: typeof raw.heartRate === 'number' ? raw.heartRate : undefined,
     respiratoryRate: typeof raw.respiratoryRate === 'number' ? raw.respiratoryRate : undefined,
     isbed: typeof raw.isbed === 'number' ? raw.isbed : undefined,
@@ -77,11 +85,12 @@ function mapRealtimeItem(raw: Record<string, unknown>): RadarRealtimeInput | nul
 function mapReportItem(raw: Record<string, unknown>): RadarReportInput | null {
   const mac = typeof raw.mac === 'string' ? raw.mac : '';
   const sleep_id = typeof raw.sleep_id === 'string' ? raw.sleep_id : '';
-  if (!mac || !sleep_id) return null;
+  const radarNumber = callbackSide(raw.radar_number);
+  if (!mac || !sleep_id || radarNumber == null) return null;
   return {
     sleep_id,
     mac,
-    radar_number: typeof raw.radar_number === 'number' ? raw.radar_number : undefined,
+    radar_number: radarNumber,
     inbed_time: typeof raw.inbed_time === 'number' ? raw.inbed_time : undefined,
     outbed_time: typeof raw.outbed_time === 'number' ? raw.outbed_time : undefined,
     deep_sleeptime: typeof raw.deep_sleeptime === 'number' ? raw.deep_sleeptime : undefined,
@@ -100,7 +109,7 @@ function mapReportItem(raw: Record<string, unknown>): RadarReportInput | null {
 }
 
 /** 厂商推送实时数据 */
-async function handleDatapost(c: Context) {
+async function handleDatapost(c: Context, deviceType: RadarVendorType = 'unknown') {
   const body = await c.req.json().catch(() => null);
   if (!Array.isArray(body)) {
     return c.json({ ret: 1, msg: 'payload must be array' }, 400);
@@ -111,14 +120,14 @@ async function handleDatapost(c: Context) {
     .map(mapRealtimeItem)
     .filter((x): x is RadarRealtimeInput => x !== null);
 
-  const stored = await upsertRealtime(items);
-  const mqtt = await forwardRadarUploads('realtime', items);
-  console.log(`[radar] datapost stored=${stored} mqtt=${mqtt}`);
-  return c.json({ ret: 0, msg: 'ok', stored });
+  const accepted = await ingestRadarRealtime(await identifyRadarUploads(items, deviceType));
+  const mqtt = await forwardRadarUploads('realtime', accepted);
+  console.log(`[radar] datapost stored=${accepted.length} mqtt=${mqtt}`);
+  return c.json({ ret: 0, msg: 'ok', stored: accepted.length });
 }
 
 /** 厂商推送睡眠报告 */
-async function handleReportpost(c: Context) {
+async function handleReportpost(c: Context, deviceType: RadarVendorType = 'unknown') {
   const body = await c.req.json().catch(() => null);
   if (!Array.isArray(body)) {
     return c.json({ ret: 1, msg: 'payload must be array' }, 400);
@@ -129,16 +138,38 @@ async function handleReportpost(c: Context) {
     .map(mapReportItem)
     .filter((x): x is RadarReportInput => x !== null);
 
-  const stored = await upsertReports(items);
-  const mqtt = await forwardRadarUploads('sleep_report', items);
-  console.log(`[radar] reportpost stored=${stored} mqtt=${mqtt}`);
-  return c.json({ ret: 0, msg: 'ok', stored });
+  const accepted = await ingestRadarReports(await identifyRadarUploads(items, deviceType));
+  const mqtt = await forwardRadarUploads('sleep_report', accepted);
+  console.log(`[radar] reportpost stored=${accepted.length} mqtt=${mqtt}`);
+  return c.json({ ret: 0, msg: 'ok', stored: accepted.length });
 }
 
-radarRoutes.post('/datapost', requireRadarPushAuth, handleDatapost);
-radarRoutes.post('/datapost/:token', requireRadarPushAuth, handleDatapost);
-radarRoutes.post('/reportpost', requireRadarPushAuth, handleReportpost);
-radarRoutes.post('/reportpost/:token', requireRadarPushAuth, handleReportpost);
+radarRoutes.post('/datapost', requireRadarPushAuth, (c) => handleDatapost(c));
+radarRoutes.post('/datapost/:token', requireRadarPushAuth, (c) => handleDatapost(c));
+radarRoutes.post('/reportpost', requireRadarPushAuth, (c) => handleReportpost(c));
+radarRoutes.post('/reportpost/:token', requireRadarPushAuth, (c) => handleReportpost(c));
+
+/** A product claim is trusted only on a route with its own distinct credential (constraint #7). */
+function vendorPush(kind: Exclude<RadarVendorType, 'unknown'>, handler: typeof handleDatapost) {
+  return async (c: Context) => {
+    const secret = config.radarVendorPushSecrets[kind];
+    const other = config.radarVendorPushSecrets[kind === 'radar' ? 'thin_mattress' : 'radar'];
+    if (safeEqual(secret, config.radarPushSecret) || safeEqual(secret, other) ||
+        !radarPushTokenOk(secret, {
+          authorization: c.req.header('Authorization'),
+          queryToken: c.req.query('token'),
+          pathToken: c.req.param('token'),
+        })) return c.json({ ret: 1, msg: 'unauthorized' }, 401);
+    return handler(c, kind);
+  };
+}
+
+for (const [slug, kind] of [['radar', 'radar'], ['thin-mattress', 'thin_mattress']] as const) {
+  radarRoutes.post(`/vendor/${slug}/datapost`, vendorPush(kind, handleDatapost));
+  radarRoutes.post(`/vendor/${slug}/datapost/:token`, vendorPush(kind, handleDatapost));
+  radarRoutes.post(`/vendor/${slug}/reportpost`, vendorPush(kind, handleReportpost));
+  radarRoutes.post(`/vendor/${slug}/reportpost/:token`, vendorPush(kind, handleReportpost));
+}
 
 /** App 查询最新实时数据（?radar=2 取双雷达设备的另一侧） */
 radarRoutes.get('/latest', requireAuth, async (c) => {

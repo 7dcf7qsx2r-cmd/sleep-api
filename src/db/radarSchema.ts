@@ -37,7 +37,7 @@ export const RADAR_MIGRATION_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_radar_realtime_updated ON radar_realtime_latest (updated_at DESC)`,
 
   `CREATE TABLE IF NOT EXISTS radar_sleep_reports (
-    sleep_id TEXT PRIMARY KEY,
+    sleep_id TEXT NOT NULL,
     mac TEXT NOT NULL,
     radar_number INT NOT NULL DEFAULT 1,
     inbed_time INT,
@@ -54,9 +54,21 @@ export const RADAR_MIGRATION_STATEMENTS = [
     resplist_json JSONB,
     datelist_json JSONB,
     raw_json JSONB NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (mac, radar_number, sleep_id)
   )`,
   `ALTER TABLE radar_sleep_reports ADD COLUMN IF NOT EXISTS radar_number INT NOT NULL DEFAULT 1`,
+  `DO $$
+  DECLARE pk_name TEXT;
+  BEGIN
+    SELECT c.conname INTO pk_name FROM pg_constraint c
+    WHERE c.conrelid = 'radar_sleep_reports'::regclass
+      AND c.contype = 'p' AND array_length(c.conkey, 1) = 1;
+    IF pk_name IS NOT NULL THEN
+      EXECUTE format('ALTER TABLE radar_sleep_reports DROP CONSTRAINT %I', pk_name);
+      ALTER TABLE radar_sleep_reports ADD PRIMARY KEY (mac, radar_number, sleep_id);
+    END IF;
+  END $$`,
   `CREATE INDEX IF NOT EXISTS idx_radar_reports_mac ON radar_sleep_reports (mac, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_radar_reports_mac_radar ON radar_sleep_reports (mac, radar_number, created_at DESC)`,
 
@@ -69,4 +81,28 @@ export const RADAR_MIGRATION_STATEMENTS = [
     PRIMARY KEY (mac, radar_number)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_radar_device_bindings_user ON radar_device_bindings (user_id)`,
+  `CREATE TABLE IF NOT EXISTS radar_vendor_identity (
+    mac TEXT PRIMARY KEY CHECK (mac ~ '^[0-9A-F]{12}$'),
+    iot_sn TEXT NOT NULL UNIQUE,
+    device_type TEXT NOT NULL DEFAULT 'unknown' CHECK (device_type IN ('unknown', 'radar', 'thin_mattress')),
+    classified_at TIMESTAMPTZ
+  )`,
+  `CREATE TABLE IF NOT EXISTS radar_realtime_dedupe (
+    mac TEXT NOT NULL,
+    radar_number INT NOT NULL CHECK (radar_number IN (1, 2)),
+    source_at TIMESTAMPTZ NOT NULL,
+    fingerprint TEXT NOT NULL,
+    seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (mac, radar_number, source_at, fingerprint)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_radar_realtime_dedupe_seen ON radar_realtime_dedupe (seen_at)`,
+  `CREATE TABLE IF NOT EXISTS radar_report_dedupe (
+    mac TEXT NOT NULL,
+    radar_number INT NOT NULL CHECK (radar_number IN (1, 2)),
+    sleep_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (mac, radar_number, sleep_id, fingerprint)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_radar_report_dedupe_seen ON radar_report_dedupe (seen_at)`,
 ];

@@ -1,5 +1,5 @@
 import { query } from '../db/client.js';
-import { IotBindError, isValidIotSn, normalizeIotSn, requireOwnedIotBinding } from './iot.js';
+import { IotBindError, isValidIotSn, normalizeIotSn, requireOwnedIotBinding, withIotBindingLock } from './iot.js';
 import {
   EPOCH_MS,
   IOT_SLEEP_TTL_DAYS,
@@ -28,15 +28,27 @@ import {
   type PillowSleepEstimate,
 } from './iotSleepEstimate.js';
 import { computeSleepDepthSeries } from './iotSleepDepth.js';
-import { toDateOnly } from '../utils/civilDate.js';
+import { addCivilDays, sleepNightDate, toDateOnly } from '../utils/civilDate.js';
 
 const CATCHUP_BATCH = 5_000;
 const CATCHUP_MAX_BATCHES = 8;
 /** 呼吸提取需要 epoch 前 120s 的尾随窗口，再留 30s 余量 */
 const LOOKBACK_MS = RESP_WINDOW_MS + EPOCH_MS;
-const TTL_INTERVAL = `${IOT_SLEEP_TTL_DAYS} days`;
+const RAW_RECOMPUTE_INTERVAL = `${IOT_SLEEP_TTL_DAYS} days`;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CLEANUP_NIGHT_BATCH = 16;
+const CLEANUP_REPORT_BATCH = 256;
+const CLEANUP_IDLE_MS = 60 * 60 * 1000;
+const FEATURE_INPUT_LOOKBACK_MS = RESP_WINDOW_MS - EPOCH_MS;
 
 let catchUpRunning = false;
+let nextCleanupAtMs = 0;
+
+interface FeatureWindow {
+  firstMs: number;
+  endMs: number;
+  count: number;
+}
 
 export interface SleepEpochRow extends SleepEpoch {
   sn: string;
@@ -47,6 +59,7 @@ export interface PillowSleepSession extends PillowSleepEstimate {
   sn: string;
   productKey: string;
   computedAt: string;
+  featureWindow?: FeatureWindow;
 }
 
 function receivedAtMs(value: Date | string): number {
@@ -269,7 +282,7 @@ async function upsertEpoch(sn: string, productKey: SleepProductKey, epoch: Sleep
 async function upsertSession(
   sn: string,
   productKey: SleepProductKey,
-  estimate: PillowSleepEstimate,
+  estimate: PillowSleepSession,
 ): Promise<void> {
   await query(
     `INSERT INTO iot_sleep_sessions (
@@ -295,7 +308,11 @@ async function upsertSession(
        confidence = EXCLUDED.confidence,
        source = EXCLUDED.source,
        evidence_json = EXCLUDED.evidence_json,
-       computed_at = NOW()`,
+       computed_at = NOW()
+     WHERE iot_sleep_sessions.evidence_json->'featureWindow' IS NULL
+        OR ((EXCLUDED.evidence_json #>> '{featureWindow,firstMs}')::bigint <= (iot_sleep_sessions.evidence_json #>> '{featureWindow,firstMs}')::bigint
+        AND (EXCLUDED.evidence_json #>> '{featureWindow,endMs}')::bigint >= (iot_sleep_sessions.evidence_json #>> '{featureWindow,endMs}')::bigint
+        AND (EXCLUDED.evidence_json #>> '{featureWindow,count}')::int >= (iot_sleep_sessions.evidence_json #>> '{featureWindow,count}')::int)`,
     [
       sn,
       estimate.nightDate,
@@ -312,7 +329,7 @@ async function upsertSession(
       estimate.avgBreathRate,
       estimate.confidence,
       estimate.source,
-      JSON.stringify(sleepEvidence(estimate)),
+      JSON.stringify({ ...sleepEvidence(estimate), featureWindow: estimate.featureWindow }),
     ],
   );
 }
@@ -322,39 +339,72 @@ export async function recomputePillowNight(
   nightDate: string,
   productKey?: SleepProductKey,
 ): Promise<PillowSleepEstimate> {
-  const session = await computeAvailableSession(sn, nightDate, await getSleepSession(sn, nightDate), productKey);
-  if (session.recomputed) await upsertSession(sn, session.result.source, session.result);
-  return session.result;
+  const { result, recomputed } = await computeAvailableSession(sn, nightDate, await getSleepSession(sn, nightDate), productKey);
+  if (recomputed) await upsertSession(sn, result.source, result);
+  return result;
+}
+
+function featureWindow(rows: SleepEpochRow[]): FeatureWindow | undefined {
+  if (!rows.length) return undefined;
+  return { firstMs: rows[0]!.epochStartMs, endMs: rows[rows.length - 1]!.epochStartMs + EPOCH_MS, count: rows.length };
+}
+
+function coversCachedNight(current: FeatureWindow | undefined, cached: PillowSleepSession): boolean {
+  if (!current) return false;
+  const { firstMs, endMs, count } = current;
+  const prior = cached.featureWindow;
+  if (prior && (firstMs > prior.firstMs || endMs < prior.endMs || count < prior.count)) return false;
+  // 历史缓存没有特征覆盖窗口，至少不能丢掉已记录的主会话或午睡。
+  return ![cached, ...(cached.sessions ?? [])].some((session) =>
+    (session.sleepStart && firstMs > Date.parse(session.sleepStart)) ||
+    (session.sleepEnd && endMs < Date.parse(session.sleepEnd)));
 }
 
 async function computeAvailableSession(sn: string, nightDate: string, cached: PillowSleepSession | null,
   productKey?: SleepProductKey): Promise<{ result: PillowSleepSession; recomputed: boolean }> {
   const rows = await listSleepEpochs(sn, nightDate);
-  if (cached && !rows.length) return { result: cached, recomputed: false };
-  // #3 原始格的保留期可以从一晚中途截断。重算必须覆盖所有已记录会话，包括午睡。
-  if (cached?.productKey === PILLOW_PRODUCT_KEY) {
-    const previous = [cached, ...(cached.sessions ?? [])];
-    const first = rows[0]!.epochStartMs;
-    const end = rows[rows.length - 1]!.epochStartMs + EPOCH_MS;
-    if (previous.some(s => (s.sleepStart && first > Date.parse(s.sleepStart)) ||
-      (s.sleepEnd && end < Date.parse(s.sleepEnd)))) return { result: cached, recomputed: false };
-  }
+  const window = featureWindow(rows);
+  if (cached && !coversCachedNight(window, cached)) return { result: cached, recomputed: false };
   const key = productKey ?? rows[0]?.productKey;
   const pk = isSleepProductKey(key) ? key : await resolveProductKey(sn);
   const estimate = estimatePillowSleep(rows, nightDate, pk);
-  return { result: { sn, productKey: pk, computedAt: new Date().toISOString(), ...estimate }, recomputed: rows.length > 0 };
+  return { result: { sn, productKey: pk, computedAt: new Date().toISOString(), ...estimate, featureWindow: window }, recomputed: rows.length > 0 };
 }
 
-export async function purgeExpiredSleepEpochs(): Promise<void> {
-  await query(
-    `DELETE FROM iot_sleep_epochs
-     WHERE epoch_start < NOW() - INTERVAL '${TTL_INTERVAL}'`,
+function retentionDays(value: string | undefined, fallback: number, min: number, max: number): number {
+  if (!value || !/^\d+$/.test(value)) return fallback;
+  const days = Number(value);
+  return Number.isInteger(days) && days >= min && days <= max ? days : fallback;
+}
+
+export async function purgeExpiredSleepEpochs(now = new Date()): Promise<{ pending: boolean }> {
+  const featureDays = retentionDays(process.env.IOT_SLEEP_FEATURE_RETENTION_DAYS, 90, 4, 365);
+  const reportDays = Math.max(featureDays, retentionDays(process.env.IOT_SLEEP_REPORT_RETENTION_DAYS, 365, 4, 730));
+  const currentNight = sleepNightDate(now);
+  const featureFrom = addCivilDays(currentNight, -featureDays);
+  const reportFrom = addCivilDays(currentNight, -reportDays);
+  const expiredNights = await query<{ sn: string; night_date: Date | string }>(
+    `SELECT DISTINCT night_date, sn FROM iot_sleep_epochs WHERE night_date < $1::date
+     ORDER BY night_date, sn LIMIT $2`, [featureFrom, CLEANUP_NIGHT_BATCH],
   );
-  await query(
+  for (const row of expiredNights.rows) {
+    const night = toDateOnly(row.night_date)!;
+    if (night >= reportFrom && !await getSleepSession(row.sn, night)) {
+      await recomputePillowNight(row.sn, night);
+    }
+    // 整晚删除，且还在报告保留期内的夜晚必须已有持久化摘要。
+    await query(`DELETE FROM iot_sleep_epochs AS e WHERE e.sn = $1 AND e.night_date = $2::date
+      AND (e.night_date < $3::date OR EXISTS (
+        SELECT 1 FROM iot_sleep_sessions AS s WHERE s.sn = e.sn AND s.night_date = e.night_date
+      ))`, [row.sn, night, reportFrom]);
+  }
+  const reports = await query(
     `DELETE FROM iot_sleep_sessions
-     WHERE night_date < ((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date - $1::int)`,
-    [IOT_SLEEP_TTL_DAYS],
+     WHERE (sn, night_date) IN (SELECT sn, night_date FROM iot_sleep_sessions
+       WHERE night_date < $1::date ORDER BY night_date, sn LIMIT $2)`,
+    [reportFrom, CLEANUP_REPORT_BATCH],
   );
+  return { pending: expiredNights.rows.length === CLEANUP_NIGHT_BATCH || reports.rowCount === CLEANUP_REPORT_BATCH };
 }
 
 export async function catchUpPillowSleepEpochs(
@@ -383,7 +433,7 @@ export async function catchUpPillowSleepEpochs(
        WHERE sn = $1
          AND product_key = $2
          AND id > $3
-         AND received_at > NOW() - INTERVAL '${TTL_INTERVAL}'
+         AND received_at > NOW() - INTERVAL '${RAW_RECOMPUTE_INTERVAL}'
        ORDER BY id ASC
        LIMIT $4`,
       [id, pk, cursor, CATCHUP_BATCH],
@@ -430,11 +480,11 @@ export async function catchUpPillowSleepEpochs(
       nightDates.add(epoch.nightDate);
       wrote += 1;
     }
-    await saveCursor(id, lastClosedId);
-    advancedTo = lastClosedId;
     for (const nightDate of nightDates) {
       await recomputePillowNight(id, nightDate, pk);
     }
+    await saveCursor(id, lastClosedId);
+    advancedTo = lastClosedId;
     if (rows.length < CATCHUP_BATCH) break;
   }
   return { epochs: wrote, advancedTo };
@@ -450,7 +500,10 @@ export async function catchUpIotSleepEpochs(): Promise<{ sns: number; epochs: nu
       const result = await catchUpPillowSleepEpochs(device.sn, Date.now(), device.productKey);
       epochs += result.epochs;
     }
-    await purgeExpiredSleepEpochs();
+    if (Date.now() >= nextCleanupAtMs) {
+      const cleanup = await purgeExpiredSleepEpochs();
+      if (!cleanup.pending) nextCleanupAtMs = Date.now() + CLEANUP_IDLE_MS;
+    }
     return { sns: devices.length, epochs };
   } finally {
     catchUpRunning = false;
@@ -469,8 +522,8 @@ export function startIotSleepEpochLoop(): void {
   }, 5_000);
 }
 
-export async function listSleepEpochs(sn: string, nightDate: string, from?: Date): Promise<SleepEpochRow[]> {
-  const { rows } = await query<{
+export async function listSleepEpochs(sn: string, nightDate: string, from?: Date, q = query): Promise<SleepEpochRow[]> {
+  const { rows } = await q<{
     sn: string;
     epoch_start: Date | string;
     product_key: string;
@@ -508,8 +561,8 @@ export async function listSleepEpochs(sn: string, nightDate: string, from?: Date
   return rows.map(mapEpochRow);
 }
 
-export async function getSleepSession(sn: string, nightDate: string): Promise<PillowSleepSession | null> {
-  const { rows } = await query<{
+export async function getSleepSession(sn: string, nightDate: string, q = query): Promise<PillowSleepSession | null> {
+  const { rows } = await q<{
     sn: string;
     night_date: Date | string;
     product_key: string;
@@ -526,7 +579,7 @@ export async function getSleepSession(sn: string, nightDate: string): Promise<Pi
     confidence: string;
     source: string;
     computed_at: Date | string;
-    evidence_json: ReturnType<typeof sleepEvidence> | null;
+    evidence_json: (ReturnType<typeof sleepEvidence> & { featureWindow?: FeatureWindow }) | null;
   }>(
     `SELECT sn, night_date, product_key, sleep_start, sleep_end,
             duration_minutes, deep_minutes, light_minutes, rem_minutes, awake_minutes,
@@ -679,8 +732,27 @@ export async function getOwnedSleepEpochs(
 ): Promise<ReturnType<typeof serializeSleepEpoch>[]> {
   const id = requireSn(sn);
   const { boundAt } = await requireOwnedIotBinding(userId, id);
-  const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + RESP_WINDOW_MS - EPOCH_MS));
+  const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + FEATURE_INPUT_LOOKBACK_MS));
   return serializeSleepEpochsWithDepth(rows);
+}
+
+function cachedNightIsOwned(cached: PillowSleepSession, nightDate: string, boundAt: Date): boolean {
+  const end = Date.parse(`${nightDate}T12:00:00+08:00`);
+  const start = end - DAY_MS;
+  const boundMs = boundAt.getTime();
+  // 整晚汇总依赖全部夜间特征，包括首个格之前的呼吸尾随窗口。
+  if (!Number.isFinite(end) || !Number.isFinite(boundMs) ||
+      sleepNightDate(new Date(start)) !== nightDate || cached.nightDate !== nightDate ||
+      boundMs > start - FEATURE_INPUT_LOOKBACK_MS) return false;
+  const window = cached.featureWindow;
+  if (window && !(window.firstMs >= start && window.endMs <= end && window.firstMs < window.endMs)) return false;
+  return [cached, ...(cached.sessions ?? [])].every((session) => {
+    if (session.sleepStart === null && session.sleepEnd === null) return session === cached;
+    if (!session.sleepStart || !session.sleepEnd) return false;
+    const from = Date.parse(session.sleepStart);
+    const to = Date.parse(session.sleepEnd);
+    return from >= start && from < end && to >= from && to <= end;
+  });
 }
 
 export async function getOwnedSleepSummary(
@@ -689,13 +761,20 @@ export async function getOwnedSleepSummary(
   nightDate: string,
 ): Promise<ReturnType<typeof serializeSleepSession> | null> {
   const id = requireSn(sn);
-  const { boundAt } = await requireOwnedIotBinding(userId, id);
-  const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + RESP_WINDOW_MS - EPOCH_MS));
-  if (!rows.length) return null;
-  // The shared device summary can span a transfer; compute from only the readable epochs.
-  const key = rows[0]!.productKey;
-  const estimate = estimatePillowSleep(rows, nightDate, isSleepProductKey(key) ? key : await resolveProductKey(id));
-  return serializeSleepSession({ sn: id, productKey: estimate.source, computedAt: new Date().toISOString(), ...estimate });
+  await requireOwnedIotBinding(userId, id);
+  return withIotBindingLock(id, async (q) => {
+    const { boundAt } = await requireOwnedIotBinding(userId, id, q);
+    const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + FEATURE_INPUT_LOOKBACK_MS), q);
+    const cached = await getSleepSession(id, nightDate, q);
+    if (cached && cachedNightIsOwned(cached, nightDate, boundAt) && !coversCachedNight(featureWindow(rows), cached)) {
+      return serializeSleepSession(cached);
+    }
+    if (!rows.length) return null;
+    // 当前绑定从这晚中途开始时，仅根据可读范围内的特征重算。
+    const key = rows[0]!.productKey;
+    const estimate = estimatePillowSleep(rows, nightDate, isSleepProductKey(key) ? key : PILLOW_PRODUCT_KEY);
+    return serializeSleepSession({ sn: id, productKey: estimate.source, computedAt: new Date().toISOString(), ...estimate });
+  });
 }
 
 export async function getWatchSleepEpochs(sn: string, nightDate: string) {

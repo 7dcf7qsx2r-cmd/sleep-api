@@ -1,4 +1,5 @@
 import { IOT_MONITOR_MIGRATION_STATEMENTS } from './iotMonitorSchema.js';
+import { IOT_REPORTING_MIGRATION_STATEMENTS } from './iotReportingSchema.js';
 
 /** Keep in sync with sleep-mqtt/auth/src/schema.ts */
 export const IOT_MIGRATION_STATEMENTS = [
@@ -76,6 +77,7 @@ export const IOT_MIGRATION_STATEMENTS = [
     PRIMARY KEY (sn, epoch_start)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_iot_sleep_epochs_sn_night ON iot_sleep_epochs (sn, night_date, epoch_start)`,
+  `CREATE INDEX IF NOT EXISTS idx_iot_sleep_epochs_retention ON iot_sleep_epochs (night_date, sn)`,
   `ALTER TABLE iot_sleep_epochs ADD COLUMN IF NOT EXISTS resp_rate DOUBLE PRECISION`,
   `ALTER TABLE iot_sleep_epochs ADD COLUMN IF NOT EXISTS resp_prom DOUBLE PRECISION`,
   `ALTER TABLE iot_sleep_epochs ADD COLUMN IF NOT EXISTS resp_amp DOUBLE PRECISION`,
@@ -107,5 +109,7 @@ export const IOT_MIGRATION_STATEMENTS = [
     PRIMARY KEY (sn, night_date)
   )`,
   `ALTER TABLE iot_sleep_sessions ADD COLUMN IF NOT EXISTS evidence_json JSONB`,
+  `CREATE INDEX IF NOT EXISTS idx_iot_sleep_sessions_retention ON iot_sleep_sessions (night_date, sn)`,
   ...IOT_MONITOR_MIGRATION_STATEMENTS,
+  ...IOT_REPORTING_MIGRATION_STATEMENTS,
 ];

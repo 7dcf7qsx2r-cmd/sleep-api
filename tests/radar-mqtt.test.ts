@@ -24,11 +24,11 @@ test('mattress uses the vendor serial, otherwise the wifi mac', () => {
 test('realtime and sleep report use different topics', () => {
   assert.equal(
     radarMqttTopic('realtime', 'omty26011605'),
-    '/sys/br_mattress/OMTY26011605/thing/property/post',
+    '/sys/br_mattress/OMTY26011605/up/telemetry/side_1',
   );
   assert.equal(
-    radarMqttTopic('sleep_report', 'OMTY26011605'),
-    '/sys/br_mattress/OMTY26011605/thing/event/sleep_report/post',
+    radarMqttTopic('sleep_report', 'OMTY26011605', 2),
+    '/sys/br_mattress/OMTY26011605/thing/event/sleep_report_side_2/post',
   );
 });
 
@@ -46,7 +46,7 @@ test('forward sends the vendor object and keeps going after one failure', async 
     assert.equal(n, 1);
     assert.deepEqual(sent, [{
       sn: 'OMTY26011605',
-      topic: '/sys/br_mattress/OMTY26011605/thing/property/post',
+      topic: '/sys/br_mattress/OMTY26011605/up/telemetry/side_1',
       payload: vendor,
     }]);
   } finally {

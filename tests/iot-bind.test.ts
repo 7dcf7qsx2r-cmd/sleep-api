@@ -186,6 +186,37 @@ describe('iot bind', { concurrency: false }, () => {
     assert.equal(await api.getOwnedSleepSummary(USER_A, sn, nightDate), null);
   });
 
+  test('archived summary fallback requires the full Shanghai night and preceding feature input within this binding', async () => {
+    const sn = 'ARCHIVE0001';
+    const nightDate = '2026-08-20';
+    const api = await import('../src/services/iotSleepEpochs.js');
+    await iot.bindIotDevice({ userId: USER_A, sn, model: 'CIS-IP' });
+    await query(`UPDATE iot_device_bindings SET bound_at = '2026-08-19T11:58:30+08:00' WHERE sn = $1`, [sn]);
+    await query(`INSERT INTO iot_sleep_sessions (
+      sn, night_date, product_key, sleep_start, sleep_end, duration_minutes, evidence_json
+    ) VALUES ($1, $2::date, 'cis_ip', '2026-08-19T23:00:00+08:00', '2026-08-20T06:00:00+08:00', 420,
+      '{"algorithmVersion":4,"sessions":[{"id":"night","sleepStart":"2026-08-19T15:00:00.000Z","sleepEnd":"2026-08-19T22:00:00.000Z","ended":true}]}')`,
+    [sn, nightDate]);
+
+    assert.deepEqual(await api.getOwnedSleepEpochs(USER_A, sn, nightDate), []);
+    assert.equal((await api.getOwnedSleepSummary(USER_A, sn, nightDate))?.durationMinutes, 420);
+    assert.equal((await api.getWatchSleepSummary(sn, nightDate)).durationMinutes, 420);
+    await assert.rejects(() => api.getOwnedSleepSummary(USER_B, sn, nightDate), { code: 'not_found' });
+
+    await query(`UPDATE iot_device_bindings SET bound_at = '2026-08-19T11:58:30.001+08:00' WHERE sn = $1`, [sn]);
+    assert.equal(await api.getOwnedSleepSummary(USER_A, sn, nightDate), null);
+    await iot.unbindIotDevice(USER_A, sn);
+    await iot.bindIotDevice({ userId: USER_B, sn, model: 'CIS-IP' });
+    await query(`UPDATE iot_device_bindings SET bound_at = '2026-08-19T22:30:00+08:00' WHERE sn = $1`, [sn]);
+    assert.equal(await api.getOwnedSleepSummary(USER_B, sn, nightDate), null);
+    await assert.rejects(() => api.getOwnedSleepSummary(USER_A, sn, nightDate), { code: 'not_found' });
+
+    await query(`UPDATE iot_device_bindings SET bound_at = '2026-08-19T11:55:00+08:00' WHERE sn = $1`, [sn]);
+    await query(`UPDATE iot_sleep_sessions SET evidence_json = jsonb_set(evidence_json, '{sessions,0,sleepStart}',
+      '"2026-08-19T03:00:00.000Z"'::jsonb) WHERE sn = $1`, [sn]);
+    assert.equal(await api.getOwnedSleepSummary(USER_B, sn, nightDate), null);
+  });
+
   test('latest keeps realtime raw and attaches the last SleepReportNew', async () => {
     await bindBeforeFixtureMessages('14639369CE28', 'CIS IP');
     const sleepPayload = {

@@ -161,3 +161,23 @@ test('unbind rejects stale confirmation, writes one audit record on retries and 
   assert.equal((await app.request('/admin/iot-watch/unbind', { method: 'POST', headers: { Authorization: `Bearer ${full}` } })).status, 410);
   assert.match(await (await app.request('/admin/iot-watch')).text(), /sleep_admin_token/);
 });
+
+test('vendor classification and online state follow trusted identity and source freshness', async () => {
+  await db.query("INSERT INTO iot_products (product_key, name) VALUES ('br_mattress', '厂家云镜像')");
+  await db.query(`INSERT INTO iot_devices (sn, product_key, device_secret)
+    VALUES ('VENDOR-01', 'br_mattress', 'unused'), ('VENDOR-02', 'br_mattress', 'unused')`);
+  await db.query(`INSERT INTO radar_vendor_identity (mac, iot_sn, device_type)
+    VALUES ('000000000001', 'VENDOR-01', 'radar'), ('000000000002', 'VENDOR-02', 'unknown')`);
+  await db.query(`INSERT INTO radar_realtime_latest (mac, radar_number, isbed, online, time_stamp)
+    VALUES ('000000000001',1,0,2,NOW()),('000000000001',2,1,2,NOW()-INTERVAL '5 minutes'),
+           ('000000000002',1,1,1,NOW()-INTERVAL '5 minutes')`);
+  const radar = await (await get('/devices/VENDOR-01')).json();
+  assert.deepEqual([radar.productGroup, radar.transport, radar.brokerConnected, radar.connection, radar.dataFresh, radar.usage],
+    ['vendor_radar', 'vendor_http', null, 'online', true, 'unknown']);
+  const old = await (await get('/devices/VENDOR-02')).json();
+  assert.deepEqual([old.productGroup, old.connection, old.dataFresh, old.usage],
+    ['vendor_unclassified', 'unknown', false, 'unknown']);
+  const overview = await (await get('/overview?productKey=vendor_radar')).json();
+  assert.equal(overview.total, 1);
+  assert.ok(overview.storage && 'rawRetentionDays' in overview.storage);
+});

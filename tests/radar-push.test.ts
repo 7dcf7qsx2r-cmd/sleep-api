@@ -11,6 +11,9 @@ const dataDir = mkdtempSync(join(tmpdir(), 'sleep-api-radar-'));
 process.env.USE_PGLITE = '1';
 process.env.PGLITE_DATA_DIR = dataDir;
 process.env.RADAR_PUSH_SECRET = 'push-secret-1';
+process.env.RADAR_VENDOR_RADAR_PUSH_SECRET = 'push-radar-only';
+process.env.RADAR_VENDOR_THIN_MATTRESS_PUSH_SECRET = 'push-thin-only';
+process.env.RADAR_VENDOR_UTC_OFFSET = '+08:00';
 
 let closeDb: typeof import('../src/db/client.js').closeDb;
 let query: typeof import('../src/db/client.js').query;
@@ -60,6 +63,9 @@ before(async () => {
   )`);
   await query(
     `INSERT INTO radar_realtime_latest (mac, heart_rate, isbed, online) VALUES ('246F28ABC618', 72, 1, 1)`,
+  );
+  await query(
+    `INSERT INTO radar_sleep_reports (sleep_id, mac, sleep_score) VALUES ('legacy-report', '246F28ABC618', 81)`,
   );
   for (const sql of CBTI_MIGRATION_STATEMENTS.filter((s) => s.includes('radar_realtime_series'))) {
     await query(sql);
@@ -111,6 +117,9 @@ describe('radar storage', { concurrency: false }, () => {
       `SELECT radar_number FROM radar_realtime_latest WHERE mac = '246F28ABC618'`,
     );
     assert.equal(Number(rows[0]?.radar_number), 1);
+    const legacyReport = await radar.getSleepReport('246F28ABC618', undefined, 1);
+    assert.equal(legacyReport?.sleep_id, 'legacy-report');
+    assert.equal(legacyReport?.sleep_score, 81);
   });
 
   test('two sides of a dual-radar mattress are stored separately', async () => {
@@ -146,6 +155,34 @@ describe('radar storage', { concurrency: false }, () => {
     assert.deepEqual(left.map((r) => r.sleep_id), ['r-left']);
   });
 
+  test('report retries do not write or mirror again and IDs are scoped by device and side', async () => {
+    const left = { sleep_id: 'same-id', mac: '3C71BF2E9A11', radar_number: 1, sleep_score: 71 };
+    const right = { ...left, radar_number: 2, sleep_score: 82 };
+    const another = { ...left, mac: '3C71BF2E9A12', sleep_score: 93 };
+    assert.equal(await radar.upsertReports([left, right, another, left]), 3);
+    assert.equal((await radar.getSleepReport(left.mac, undefined, 1))?.sleep_score, 71);
+    assert.equal((await radar.getSleepReport(left.mac, undefined, 2))?.sleep_score, 82);
+    assert.equal((await radar.getSleepReport(another.mac, undefined, 1))?.sleep_score, 93);
+    assert.equal(await radar.upsertReports([{ ...left, sleep_score: 73 }]), 1);
+    assert.equal(await radar.upsertReports([left]), 0);
+    assert.equal((await radar.getSleepReport(left.mac, undefined, 1))?.sleep_score, 73);
+  });
+
+  test('concurrent realtime retries count once per side while original alarm changes are retained', async () => {
+    const mac = '3C71BF2E9A13';
+    const timeStamp = new Date(Date.now() - 30_000).toISOString();
+    const item = { mac, radarNumber: 1, timeStamp, isbed: 1, heartRate: 65, alarmType: 0 };
+    const changedAlarm = { ...item, alarmType: 4 };
+    const otherSide = { ...item, radarNumber: 2 };
+    const accepted = await Promise.all([radar.upsertRealtime([item]), radar.upsertRealtime([item])]);
+    assert.equal(accepted[0]! + accepted[1]!, 1);
+    assert.equal(await radar.upsertRealtime([changedAlarm, otherSide]), 2);
+    const { rows } = await query<{ radar_number: number; samples: number }>(
+      'SELECT radar_number, samples FROM radar_realtime_series WHERE mac = $1 ORDER BY radar_number', [mac],
+    );
+    assert.deepEqual(rows, [{ radar_number: 1, samples: 2 }, { radar_number: 2, samples: 1 }]);
+  });
+
   test('late and untrusted packets do not replace newer realtime data; known samples use the same default side', async () => {
     const mac = '3C71BF2E999B';
     const latestAt = new Date(Date.now() - 20_000).toISOString();
@@ -164,6 +201,44 @@ describe('radar storage', { concurrency: false }, () => {
 });
 
 describe('radar push routes', { concurrency: false }, () => {
+  test('only dedicated credentials identify products and accepted telemetry mirrors side and source time once', async () => {
+    const { Hono } = await import('hono');
+    const { setRadarMqttPublisher } = await import('../src/services/radarMqtt.js');
+    const app = new Hono().route('/api/radar', routes.radarRoutes);
+    const mac = '3C71BF2E9A14';
+    const timeStamp = new Date(Date.now() - 1_000).toISOString();
+    const raw = { mac, sn: 'RADAR0914', radarNumber: 2, timeStamp, productKey: 'br_mattress', deviceModel: 35 };
+    const calls: { sourceAt?: string; sn: string; topic: string }[] = [];
+    setRadarMqttPublisher(async (request) => { calls.push(request); });
+    const send = (path: string, token: string, payload = raw) => app.request(`/api/radar${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify([payload]),
+    });
+    const readType = async () => (await query<{ device_type: string }>(
+      'SELECT device_type FROM radar_vendor_identity WHERE mac = $1', [mac],
+    )).rows[0]?.device_type;
+    try {
+      assert.equal((await send('/vendor/radar/datapost', 'push-secret-1')).status, 401);
+      assert.equal((await send('/vendor/thin-mattress/datapost', 'push-radar-only')).status, 401);
+      assert.equal((await send('/datapost', 'push-secret-1')).status, 200);
+      assert.equal(await readType(), 'unknown');
+      assert.equal((await send('/vendor/radar/datapost', 'push-radar-only')).status, 200);
+      assert.equal(await readType(), 'radar');
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.topic, '/sys/br_mattress/RADAR0914/up/telemetry/side_2');
+      assert.equal(calls[0]?.sourceAt, timeStamp);
+      const conflicting = await send('/vendor/thin-mattress/datapost', 'push-thin-only', { ...raw, timeStamp: new Date().toISOString() });
+      assert.equal((await conflicting.json()).stored, 0);
+      assert.equal(await readType(), 'radar');
+      const updated = await send('/datapost', 'push-secret-1', { ...raw, timeStamp: new Date().toISOString(), sn: 'REPORT0914' });
+      assert.equal((await updated.json()).stored, 1);
+      assert.equal(calls[1]?.sn, 'RADAR0914');
+      assert.equal(await readType(), 'radar');
+    } finally {
+      setRadarMqttPublisher(null);
+    }
+  });
+
   test('path token and query token both authorize the vendor push', async () => {
     const { Hono } = await import('hono');
     const app = new Hono();

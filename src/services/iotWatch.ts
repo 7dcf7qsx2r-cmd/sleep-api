@@ -7,7 +7,7 @@ export const IOT_WATCH_PRODUCT_LABEL: Record<string, string> = {
   cis_ib: '智能床垫',
   cis_iswb: '智能撑腰垫',
   cis_ip: '智能枕',
-  br_mattress: '小眠智能床垫-薄',
+  br_mattress: '厂家云设备',
 };
 
 export interface IotWatchDevice {

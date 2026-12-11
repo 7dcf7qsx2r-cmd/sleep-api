@@ -383,7 +383,7 @@ describe('cis_ip epoch catch-up', { concurrency: false }, () => {
     rmSync(dataDir, { recursive: true, force: true });
   });
 
-  test('aggregates a closed 30s window and drops 4-day-old epochs', async () => {
+  test('aggregates a closed 30s window without expanding the raw recompute horizon', async () => {
     const start = Math.floor((Date.now() - 120_000) / EPOCH_MS) * EPOCH_MS;
     const topic = '/sys/cis_ip/14639369CCDC/thing/property/post';
     for (let i = 0; i < 30; i += 1) {
@@ -417,19 +417,59 @@ describe('cis_ip epoch catch-up', { concurrency: false }, () => {
     assert.equal(hit.hrMean, 64);
     assert.equal(hit.quality, 'ok');
 
+    await query(`INSERT INTO iot_messages (product_key, sn, topic, raw_json, received_at)
+      VALUES ('cis_ip', '14639369CCDC', $1, '{"params":{"deviceStatus":{"person":1,"heart":66}}}', NOW() - INTERVAL '4 days')`, [topic]);
+    assert.equal((await catchUp('14639369CCDC', Date.now())).epochs, 0);
+  });
+
+  test('retains features by whole Shanghai night and archives the summary before expiry', async () => {
+    const asOf = new Date('2026-12-10T16:00:00+08:00');
+    const current = sleepNightDate(asOf);
+    const { addCivilDays } = await import('../src/utils/civilDate.js');
+    const retained = addCivilDays(current, -90);
+    const expired = addCivilDays(current, -91);
+    const retiredReport = addCivilDays(current, -366);
+    const retainedReport = addCivilDays(current, -365);
+    await query(
+      `INSERT INTO iot_sleep_epochs (sn, epoch_start, product_key, night_date, sample_count, in_bed_ratio, motion, quality)
+       SELECT '14639369CCDC', (($1::date - 1 + TIME '12:00') AT TIME ZONE 'Asia/Shanghai') + i * INTERVAL '30 seconds',
+              'cis_ip', $1::date, 30, 0, 0.01, 'ok' FROM generate_series(0, 1) AS slots(i)`, [retained],
+    );
     await query(
       `INSERT INTO iot_sleep_epochs (
          sn, epoch_start, product_key, night_date, sample_count, in_bed_ratio, motion, quality
        ) VALUES (
-         '14639369CCDC', NOW() - INTERVAL '4 days', 'cis_ip', '2026-08-30', 30, 0, 0.01, 'ok'
+         '14639369CCDC', (($1::date - 1 + TIME '23:30') AT TIME ZONE 'Asia/Shanghai'), 'cis_ip', $1::date, 30, 0, 0.01, 'ok'
        )`,
+      [expired],
     );
-    await purge();
-    const leftover = await query(
-      `SELECT count(*)::int AS n FROM iot_sleep_epochs
-       WHERE sn = '14639369CCDC' AND epoch_start < NOW() - INTERVAL '3 days'`,
+    await query(`INSERT INTO iot_sleep_sessions (sn, night_date, product_key)
+      VALUES ('14639369CCDC', $1::date, 'cis_ip'), ('14639369CCDC', $2::date, 'cis_ip')`, [retiredReport, retainedReport]);
+    await purge(asOf);
+    assert.equal((await listEpochs('14639369CCDC', retained)).length, 2);
+    assert.equal((await listEpochs('14639369CCDC', expired)).length, 0);
+    const { getSleepSession } = await import('../src/services/iotSleepEpochs.js');
+    assert.equal((await getSleepSession('14639369CCDC', expired))?.featureWindow?.count, 1);
+    assert.equal(await getSleepSession('14639369CCDC', retiredReport), null);
+    assert.ok(await getSleepSession('14639369CCDC', retainedReport));
+  });
+
+  test('preserves the existing summary when leading feature rows disappear', async () => {
+    const sn = 'COVERAGE0001';
+    const night = '2026-12-03';
+    const { recomputePillowNight, getSleepSession } = await import('../src/services/iotSleepEpochs.js');
+    await query(
+      `INSERT INTO iot_sleep_epochs (sn, epoch_start, product_key, night_date, sample_count, in_bed_ratio, motion, quality)
+       SELECT $1, '2026-12-03T00:00:00+08:00'::timestamptz + i * INTERVAL '30 seconds',
+              'cis_ib', $2::date, 30, CASE WHEN i >= 8 THEN 1 ELSE 0 END, 0.01, 'ok'
+       FROM generate_series(0, 150) AS slots(i)`, [sn, night],
     );
-    assert.equal(leftover.rows[0]?.n, 0);
+    await recomputePillowNight(sn, night, 'cis_ib');
+    const full = await getSleepSession(sn, night);
+    assert.equal(full?.featureWindow?.count, 151);
+    await query(`DELETE FROM iot_sleep_epochs WHERE sn = $1 AND epoch_start = '2026-12-03T00:00:00+08:00'::timestamptz`, [sn]);
+    await recomputePillowNight(sn, night, 'cis_ib');
+    assert.deepEqual(await getSleepSession(sn, night), full);
   });
 });
 

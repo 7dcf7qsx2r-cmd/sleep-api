@@ -1,6 +1,7 @@
 import { query, withTransaction, type SqlQuery } from '../db/client.js';
 import { validateCisServiceCommand } from './iotCommands.js';
 import { IotDownlinkError, publishIotDownlink } from './iotDownlink.js';
+import { brokerReportingConnection } from './iotConnection.js';
 
 export const DEFAULT_IOT_PRODUCT_KEY = 'xiaomian_mvp';
 
@@ -209,35 +210,55 @@ export async function listBoundIotDevices(userId: string): Promise<IotBinding[]>
     bound_at: Date;
     last_seen_at: Date | null;
     property_seen_at: Date | null;
+    heartbeat_at: Date | null;
+    broker_started_at: Date | null;
+    connection_at: Date | null;
+    connected: boolean | null;
   }>(
     // 每台设备沿 (sn, received_at) 取最近一条属性/实时报文。
     // 不要对整张 iot_messages 做 GROUP BY，那会并行扫全表。
     `SELECT b.product_key, b.sn, b.alias, b.model, b.bound_at,
             d.last_seen_at,
-            p.received_at AS property_seen_at
+            p.received_at AS property_seen_at, h.heartbeat_at, h.broker_started_at, s.connection_at, s.connected
      FROM iot_device_bindings b
-     LEFT JOIN iot_devices d ON d.sn = b.sn
+     LEFT JOIN iot_devices d ON d.sn = b.sn AND d.product_key = b.product_key
+     LEFT JOIN iot_monitor_state s ON s.sn = d.sn
+     LEFT JOIN iot_monitor_ingest h ON h.id = 1
      LEFT JOIN LATERAL (
-       SELECT m.received_at
-       FROM iot_messages m
-       WHERE m.sn = b.sn AND m.received_at >= b.bound_at
-         AND (m.topic LIKE '%/thing/property/post' OR m.topic LIKE '%/up/realtime')
-       ORDER BY m.received_at DESC
+       SELECT candidates.received_at
+       FROM (
+         SELECT m.received_at FROM iot_messages_latest m
+         WHERE m.sn = b.sn AND m.product_key = b.product_key AND m.received_at >= b.bound_at
+           AND (m.topic LIKE '%/thing/property/post' OR m.topic LIKE '%/up/realtime'
+                OR m.topic LIKE '%/thing/event/property/post')
+         UNION ALL
+         (SELECT m.received_at FROM iot_messages m
+         WHERE m.sn = b.sn AND m.product_key = b.product_key AND m.received_at >= b.bound_at
+           AND m.received_at >= NOW() - INTERVAL '3 minutes'
+           AND (m.topic LIKE '%/thing/property/post' OR m.topic LIKE '%/up/realtime'
+                OR m.topic LIKE '%/thing/event/property/post')
+         ORDER BY m.received_at DESC LIMIT 1)
+       ) candidates
+       ORDER BY received_at DESC
        LIMIT 1
      ) p ON true
      WHERE b.user_id = $1
      ORDER BY b.bound_at DESC`,
     [userId],
   );
-  return rows.map((r) => ({
-    productKey: r.product_key,
-    sn: r.sn,
-    alias: r.alias,
-    model: normalizeCisModel(r.model),
-    boundAt: r.bound_at.toISOString(),
-    lastSeenAt: (r.property_seen_at ?? r.last_seen_at)?.toISOString() ?? null,
-    online: isOnline(r.property_seen_at),
-  }));
+  return rows.map((r) => {
+    const connection = brokerReportingConnection({ heartbeatAt: Number(r.heartbeat_at),
+      brokerStartedAt: Number(r.broker_started_at), connectionAt: Number(r.connection_at), connected: r.connected }, Date.now());
+    return {
+      productKey: r.product_key,
+      sn: r.sn,
+      alias: r.alias,
+      model: normalizeCisModel(r.model),
+      boundAt: r.bound_at.toISOString(),
+      lastSeenAt: (r.property_seen_at ?? r.last_seen_at)?.toISOString() ?? null,
+      online: connection === 'online' || (connection === 'unknown' && isOnline(r.property_seen_at)),
+    };
+  });
 }
 
 export async function requireOwnedIotBinding(userId: string, sn: string, q: typeof query = query) {
@@ -424,13 +445,15 @@ export async function listOwnedIotMessages(
   }));
 }
 
-export async function invokeOwnedIotCommand(input: {
+interface OwnedIotCommand {
   userId: string;
   sn: string;
   productKey?: string;
   service: string;
   params: Record<string, unknown>;
-}): Promise<{ topic: string; service: string; payload: unknown }> {
+}
+
+export async function invokeOwnedIotCommand(input: OwnedIotCommand) {
   const sn = normalizeIotSn(input.sn);
   if (!isValidIotSn(sn)) {
     throw new IotBindError('invalid_sn', '设备 SN 无效');
@@ -439,8 +462,24 @@ export async function invokeOwnedIotCommand(input: {
   if (!service) {
     throw new IotBindError('invalid_command', '缺少服务名');
   }
-  await requireOwnedIotBinding(input.userId, sn);
-  const { rows } = await query<{ product_key: string; model: string | null }>(
+  const invoke = (q: SqlQuery) => invokeOwnedCommand(q, input, sn, service);
+  return service === 'socketStatus' ? withIotBindingLock(sn, invoke) : invoke(query);
+}
+
+async function invokeOwnedCommand(q: SqlQuery, input: OwnedIotCommand, sn: string, service: string) {
+  const { boundAt } = await requireOwnedIotBinding(input.userId, sn, q);
+  if (service === 'socketStatus') {
+    const allowed = (process.env.IOT_REPORTING_MANAGED_SNS ?? '').split(',').map(normalizeIotSn);
+    const active = allowed.includes(sn) && (await q(
+      `SELECT 1 FROM iot_reporting_policies p
+       JOIN iot_device_bindings b USING (sn, product_key, user_id, bound_at)
+       JOIN iot_devices d USING (sn, product_key)
+       WHERE p.sn = $1 AND p.user_id = $2 AND p.bound_at = $3 AND d.status = 'active'`,
+      [sn, input.userId, boundAt],
+    )).rows.length > 0;
+    if (active) throw new IotBindError('invalid_command', '设备正在执行云端监测策略，请在睡眠监测模式中调整');
+  }
+  const { rows } = await q<{ product_key: string; model: string | null }>(
     `SELECT product_key, model FROM iot_device_bindings
      WHERE sn = $1 AND user_id = $2
      ORDER BY CASE WHEN product_key IN ('cis_ib', 'cis_iswb', 'cis_ip') THEN 0 ELSE 1 END

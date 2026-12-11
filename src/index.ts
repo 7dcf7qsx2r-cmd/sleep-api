@@ -3,6 +3,8 @@ import * as Sentry from '@sentry/node';
 import { assertProductionConfig, config } from './config.js';
 import { createApp } from './app.js';
 import { startIotSleepEpochLoop } from './services/iotSleepEpochs.js';
+import { startIotReportingLoop } from './services/iotReportingPolicy.js';
+import { startIotRawRetentionLoop } from './services/iotRawRetention.js';
 import { startPushDispatchLoop } from './services/push.js';
 import { registerCbtiPushGate } from './services/cbti/pushGate.js';
 import { startCbtiNightLoop } from './services/cbti/nightMonitor.js';
@@ -38,6 +40,8 @@ const server = serve({
     reap();
     setInterval(reap, 60_000).unref();
     startIotSleepEpochLoop();
+    startIotReportingLoop();
+    startIotRawRetentionLoop();
     console.log('[sleep-api] cis_ip 30s sleep-epoch catch-up started');
     startCbtiNightLoop();
     startCbtiPlanWorker();

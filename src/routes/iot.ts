@@ -13,6 +13,7 @@ import {
   unbindIotDevice,
 } from '../services/iot.js';
 import { getOwnedSleepEpochs, getOwnedSleepSummary } from '../services/iotSleepEpochs.js';
+import { getOwnedReportingPolicy, setOwnedReportingPolicy } from '../services/iotReportingPolicy.js';
 import { sleepDisplayNightDate } from '../utils/civilDate.js';
 
 export const iotRoutes = new Hono<{ Variables: AuthVariables }>();
@@ -73,6 +74,30 @@ iotRoutes.get('/devices', async (c) => {
   const devices = await listBoundIotDevices(userId);
   return c.json({ devices });
 });
+
+iotRoutes.get('/devices/:sn/reporting-policy', async (c) => {
+  const userId = requireUser(c);
+  if (!userId) return c.json({ error: 'guest_not_allowed', message: '请先登录' }, 403);
+  try {
+    return c.json({ policy: await getOwnedReportingPolicy(userId, c.req.param('sn')) });
+  } catch (err) {
+    if (err instanceof IotBindError) return c.json({ error: err.code, message: err.message }, bindErrorStatus(err));
+    throw err;
+  }
+});
+
+iotRoutes.put('/devices/:sn/reporting-policy',
+  zValidator('json', z.object({ mode: z.enum(['legacy', 'adaptive', 'high_frequency']) })), async (c) => {
+    const userId = requireUser(c);
+    if (!userId) return c.json({ error: 'guest_not_allowed', message: '请先登录' }, 403);
+    try {
+      return c.json({ policy: await setOwnedReportingPolicy(userId, c.req.param('sn'), c.req.valid('json').mode) });
+    } catch (err) {
+      if (err instanceof IotBindError) return c.json({ error: err.code, message: err.message }, bindErrorStatus(err));
+      throw err;
+    }
+  },
+);
 
 iotRoutes.get('/devices/:sn/latest', async (c) => {
   const userId = requireUser(c);

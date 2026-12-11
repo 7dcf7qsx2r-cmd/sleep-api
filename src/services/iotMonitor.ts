@@ -3,6 +3,8 @@ import { query } from '../db/client.js';
 import { writeAdminAuditLog } from '../modules/admin/audit.js';
 import { withIotBindingLock } from './iot.js';
 import { IOT_WATCH_PRODUCT_LABEL, shortTopic } from './iotWatch.js';
+import { brokerReportingConnection } from './iotConnection.js';
+import { iotRawRetentionDays } from './iotRawRetention.js';
 
 const DAY = 86_400_000;
 const SHANGHAI_OFFSET = 8 * 3_600_000;
@@ -43,10 +45,27 @@ interface InventoryRow {
   heartbeat_at: Date | null;
   continuous_since: Date | null;
   broker_started_at: Date | null;
+  vendor_type: 'unknown' | 'radar' | 'thin_mattress' | null;
+  vendor_at: Date | null;
+  vendor_online: number | null;
+  vendor_occupancy: Usage | null;
+  vendor_occupancy_at: Date | null;
+  report_mode: string | null;
+  report_target: string | null;
+  report_observed: string | null;
+  report_observed_at: Date | null;
+  report_state: string | null;
+  report_connection_at: Date | null;
 }
 
 const ISO = (value: Date | null | undefined) => value?.toISOString() ?? null;
-const productName = (row: InventoryRow) => IOT_WATCH_PRODUCT_LABEL[row.product_key] ?? (row.product_name || row.product_key);
+const productGroup = (row: InventoryRow) => row.product_key !== 'br_mattress' ? row.product_key
+  : row.vendor_type === 'radar' ? 'vendor_radar' : row.vendor_type === 'thin_mattress' ? 'vendor_thin_mattress' : 'vendor_unclassified';
+const vendorLabels: Record<string, string> = { vendor_radar: '小眠生物雷达', vendor_thin_mattress: '小眠智能床垫-薄',
+  vendor_unclassified: '厂家云设备（型号待确认）' };
+const productName = (row: InventoryRow) => vendorLabels[productGroup(row)]
+  ?? IOT_WATCH_PRODUCT_LABEL[row.product_key] ?? (row.product_name || row.product_key);
+const matchesProduct = (row: InventoryRow, filter: string) => filter === row.product_key || filter === productGroup(row);
 function maskPhone(value: string | null) {
   return value ? value.replace(/\d(?=(?:\D*\d){4})/g, '*') : null;
 }
@@ -74,7 +93,10 @@ async function readInventory(asOf: Date, scope: Scope, sn?: string) {
        ${sn ? `(SELECT jsonb_agg(jsonb_build_array(product_key, user_id::text, bound_at::text) ORDER BY product_key)
            FROM iot_device_bindings WHERE sn = d.sn)` : 'NULL'} AS binding_rows,
        u.username, u.phone, u.wechat_openid, u.wechat_unionid,
-       profile.nickname, used.last_used_at, h.heartbeat_at, h.continuous_since, h.broker_started_at
+       profile.nickname, used.last_used_at, h.heartbeat_at, h.continuous_since, h.broker_started_at,
+       vi.device_type AS vendor_type, v.vendor_at, v.vendor_online, v.vendor_occupancy, v.vendor_occupancy_at,
+       rp.mode AS report_mode, rp.target AS report_target, rp.observed AS report_observed,
+       rp.observed_at AS report_observed_at, rp.state AS report_state, rp.last_connection_at AS report_connection_at
      FROM inventory d
      LEFT JOIN iot_products p ON p.product_key = d.product_key
      LEFT JOIN iot_monitor_state s ON s.sn = d.sn
@@ -84,6 +106,21 @@ async function readInventory(asOf: Date, scope: Scope, sn?: string) {
        FROM iot_device_bindings WHERE sn = d.sn
        ORDER BY bound_at DESC, product_key LIMIT 1
      ) b ON TRUE
+     LEFT JOIN iot_reporting_policies rp ON rp.sn = d.sn AND rp.product_key = d.product_key
+       AND rp.user_id = b.user_id AND rp.bound_at = b.bound_at AND b.binding_count = 1
+     LEFT JOIN radar_vendor_identity vi ON d.product_key = 'br_mattress' AND vi.iot_sn = d.sn
+     LEFT JOIN LATERAL (
+       SELECT MAX(time_stamp) FILTER (WHERE fresh) AS vendor_at,
+         CASE WHEN bool_or(fresh AND online IN (1, 2)) THEN 1
+              WHEN bool_and(COALESCE(fresh AND online = 0, false)) THEN 0 END AS vendor_online,
+         CASE WHEN bool_or(fresh AND isbed = 1) THEN 'occupied'
+              WHEN bool_and(COALESCE(fresh AND isbed = 0, false)) THEN 'idle' END AS vendor_occupancy,
+         MAX(time_stamp) FILTER (WHERE fresh AND isbed IN (0, 1)) AS vendor_occupancy_at
+       FROM (
+         SELECT r.*, r.time_stamp BETWEEN $1::timestamptz - INTERVAL '180 seconds' AND $1::timestamptz AS fresh
+         FROM radar_realtime_latest r WHERE r.mac = vi.mac
+       ) vendor_sides
+     ) v ON TRUE
      LEFT JOIN users u ON u.id = b.user_id AND u.deleted_at IS NULL
      LEFT JOIN user_profiles profile ON profile.user_id = u.id
      LEFT JOIN LATERAL (
@@ -105,14 +142,22 @@ async function readInventory(asOf: Date, scope: Scope, sn?: string) {
 function shape(row: InventoryRow, now: number, seeAccount: boolean) {
   const healthy = Number(row.heartbeat_at) >= now - 20_000;
   const hadUpstream = row.last_upstream_at != null;
-  const online: Online = hadUpstream && Number(row.last_upstream_at) >= now - 180_000
+  const fallback: Online = hadUpstream && Number(row.last_upstream_at) >= now - 180_000
     ? (healthy ? 'online' : 'unknown')
     : healthy ? (hadUpstream ? 'offline' : 'never') : 'unknown';
-  const brokerConnected = healthy && row.broker_started_at && row.connection_at &&
-    row.connection_at >= row.broker_started_at ? row.connected : null;
+  const vendor = row.product_key === 'br_mattress';
+  const connection = vendor ? (row.vendor_online === 1 ? 'online' : row.vendor_online === 0 ? 'offline' : 'unknown')
+    : brokerReportingConnection({ heartbeatAt: Number(row.heartbeat_at), brokerStartedAt: Number(row.broker_started_at),
+        connectionAt: Number(row.connection_at), connected: row.connected }, now);
+  const online: Online = connection !== 'unknown' ? connection : vendor ? 'unknown' : fallback;
+  const brokerConnected = vendor || connection === 'unknown' ? null : connection === 'online';
+  const usageAt = vendor ? row.vendor_occupancy_at : row.occupancy_at;
+  const occupancy = vendor ? row.vendor_occupancy : row.occupancy;
   const supportsUsage = OCCUPANCY_PRODUCTS.has(row.product_key);
-  const usage: Usage = !supportsUsage ? 'unsupported' : online === 'online' && brokerConnected !== false &&
-    Number(row.occupancy_at) >= now - 90_000 ? (row.occupancy ?? 'unknown') : 'unknown';
+  const usage: Usage = !supportsUsage ? 'unsupported' : (vendor ? connection !== 'offline' : online === 'online') &&
+    Number(usageAt) >= now - 90_000 ? (occupancy ?? 'unknown') : 'unknown';
+  const reportFresh = connection !== 'offline' && Number(row.report_observed_at) >= now -
+    (row.report_observed === 'high' ? 10_000 : 90_000);
   const cutoff = now - 7 * DAY;
   const bound = row.user_id != null;
   const coverage = healthy && supportsUsage && bound && row.binding_count === 1 && row.username !== null &&
@@ -120,10 +165,17 @@ function shape(row: InventoryRow, now: number, seeAccount: boolean) {
     Number(row.continuous_since ?? Infinity) <= cutoff && Number(row.occupancy_observed_at) <= cutoff &&
     Number(row.created_at) <= cutoff && Number(row.bound_at) <= cutoff;
   return {
-    sn: row.sn, productKey: row.product_key, productName: productName(row), alias: row.alias, model: row.model,
+    sn: row.sn, productKey: row.product_key, productGroup: productGroup(row), productName: productName(row), alias: row.alias, model: row.model,
     scope: row.status === 'reconcile' ? 'reconcile' : row.status !== 'active' ? 'retired' : row.is_test ? 'test' : 'formal',
     status: row.status, createdAt: ISO(row.created_at), firstConnectedAt: ISO(row.first_connected_at),
-    lastUpstreamAt: ISO(row.last_upstream_at), brokerConnected, online, usage, usageAt: ISO(row.occupancy_at),
+    lastUpstreamAt: ISO(row.last_upstream_at), brokerConnected, online, usage, usageAt: ISO(usageAt),
+    transport: vendor ? 'vendor_http' : 'mqtt',
+    connection,
+    dataFresh: vendor ? row.vendor_at != null : hadUpstream && Number(row.last_upstream_at) >= now - 180_000,
+    reporting: row.report_mode ? { mode: row.report_mode, target: row.report_target,
+      observed: reportFresh ? row.report_observed : 'unknown', observedAt: ISO(row.report_observed_at),
+      state: row.report_state === 'verified' && (!reportFresh || connection !== 'online'
+        || Number(row.report_connection_at) !== Number(row.connection_at)) ? 'pending' : row.report_state } : null,
     supportsUsage, coverage, used: coverage && Number(row.last_used_at) >= cutoff, bound,
     bindingCount: row.binding_count ?? 0, boundAt: ISO(row.bound_at),
     account: seeAccount && bound ? {
@@ -200,25 +252,35 @@ function shanghaiDate(ms: number) {
   return new Date(ms + SHANGHAI_OFFSET).toISOString().slice(0, 10);
 }
 
+async function readStorage() {
+  const result = await query<{ raw_bytes: string; database_bytes: string }>(
+    `SELECT pg_total_relation_size('iot_messages'::regclass)::text AS raw_bytes,
+            pg_database_size(current_database())::text AS database_bytes`,
+  ).catch(() => null);
+  const item = result?.rows[0];
+  return { rawBytes: item ? Number(item.raw_bytes) : null, databaseBytes: item ? Number(item.database_bytes) : null,
+    rawRetentionDays: iotRawRetentionDays() };
+}
+
 export async function monitorOverview(scope: Scope, days: 7 | 30, productKey?: string) {
   const { id, value } = await freshSnapshot(scope);
-  const rows = value.rows.filter((row) => !productKey || row.product_key === productKey);
+  const rows = value.rows.filter((row) => !productKey || matchesProduct(row, productKey));
   const now = Number(value.asOf);
   const devices = rows.map((row) => shape(row, now, false));
   const byProduct = new Map<string, typeof devices>();
   for (const row of devices) {
-    const items = byProduct.get(row.productKey) ?? [];
+    const items = byProduct.get(row.productGroup) ?? [];
     items.push(row);
-    byProduct.set(row.productKey, items);
+    byProduct.set(row.productGroup, items);
   }
   const firstDay = shanghaiDate(now - (days - 1) * DAY);
   const lastDay = shanghaiDate(now);
-  const { rows: history } = await query<{ day: string; used: number }>(
+  const [{ rows: history }, storage] = await Promise.all([query<{ day: string; used: number }>(
     `SELECT day::text, COUNT(*)::int AS used FROM iot_monitor_usage_days
      WHERE day BETWEEN $1::date AND $2::date AND sn = ANY($3::text[]) AND last_used_at <= $4
      GROUP BY day`,
     [firstDay, lastDay, devices.map((row) => row.sn), value.asOf.toISOString()],
-  );
+  ), readStorage()]);
   const usageByDay = new Map(history.map((row) => [row.day, row.used]));
   const trend = Array.from({ length: days }, (_, index) => {
     const day = shanghaiDate(now - (days - 1 - index) * DAY);
@@ -227,8 +289,9 @@ export async function monitorOverview(scope: Scope, days: 7 | 30, productKey?: s
     return { day, used: covered ? usageByDay.get(day) ?? 0 : null, partial: day === lastDay };
   });
   return { snapshot: id, asOf: value.asOf.toISOString(), healthy: value.healthy,
-    continuousSince: ISO(value.continuousSince), ...counts(devices), trend,
-    productOptions: [...new Map(value.rows.map((row) => [row.product_key, productName(row)]))].map(([productKey, name]) => ({ productKey, name })),
+    continuousSince: ISO(value.continuousSince), ...counts(devices), trend, storage,
+    reportingFailures: devices.filter((device) => device.reporting?.state === 'failed').length,
+    productOptions: [...new Map(value.rows.map((row) => [productGroup(row), productName(row)]))].map(([productKey, name]) => ({ productKey, name })),
     products: [...byProduct].map(([key, items]) => ({ productKey: key, name: items[0]!.productName, ...counts(items) }))
       .sort((a, b) => b.total - a.total || a.productKey.localeCompare(b.productKey)) };
 }
@@ -243,7 +306,7 @@ export async function monitorList(input: {
   }
   const search = input.search?.trim().toLowerCase() ?? '';
   const matching = result.value.rows.filter((row) => {
-    if (input.productKey && row.product_key !== input.productKey) return false;
+    if (input.productKey && !matchesProduct(row, input.productKey)) return false;
     if (!search) return true;
     const fields = [row.sn, row.alias, row.model, row.product_key, productName(row)];
     if (input.seeAccount) fields.push(row.username, row.nickname, row.phone, row.wechat_openid, row.wechat_unionid);
@@ -255,7 +318,7 @@ export async function monitorList(input: {
   const items = matching.slice(previous + 1, previous + 1 + input.limit);
   return { items, total: matching.length, snapshot: result.id, asOf: result.value.asOf.toISOString(),
     healthy: result.value.healthy, nextCursor: previous + 1 + items.length < matching.length ? items.at(-1)?.sn ?? null : null,
-    products: [...new Map(result.value.rows.map((row) => [row.product_key, productName(row)]))].map(([productKey, name]) => ({ productKey, name })) };
+    products: [...new Map(result.value.rows.map((row) => [productGroup(row), productName(row)]))].map(([productKey, name]) => ({ productKey, name })) };
 }
 
 type BindingRow = [productKey: string, userId: string, boundAt: string];
