@@ -181,3 +181,15 @@ test('vendor classification and online state follow trusted identity and source 
   assert.equal(overview.total, 1);
   assert.ok(overview.storage && 'rawRetentionDays' in overview.storage);
 });
+
+test('historical archive events enforce permission and use the Shanghai day', async () => {
+  await db.query(`INSERT INTO iot_telemetry_events (sn, product_key, hour_at, event_at, packet_id, kind)
+    VALUES ('FORMAL-03','cis_ip','2026-12-05 15:00:00+00','2026-12-05 15:59:59+00',1,'disconnected'),
+           ('FORMAL-03','cis_ip','2026-12-05 16:00:00+00','2026-12-05 16:00:00+00',2,'connected')`);
+  const path = '/devices/FORMAL-03/archive-events?day=2026-12-06';
+  assert.equal((await get(path, viewer)).status,403);
+  assert.equal((await get(path.replace('12-06', '02-31'))).status,400);
+  const response = await get(path);
+  assert.equal(response.status,200);
+  assert.deepEqual((await response.json()).events.map((event: {kind:string}) => event.kind), ['connected']);
+});

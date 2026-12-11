@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { IOT_MIGRATION_STATEMENTS } from '../src/db/iotSchema.js';
+import { RADAR_MIGRATION_STATEMENTS } from '../src/db/radarSchema.js';
+import { CBTI_MIGRATION_STATEMENTS } from '../src/db/cbtiSchema.js';
 
 const directory = mkdtempSync(join(tmpdir(), 'sleep-api-iot-raw-retention-'));
 process.env.USE_PGLITE = '1';
@@ -23,6 +25,10 @@ before(async () => {
   ({ query, closeDb } = await import('../src/db/client.js'));
   retention = await import('../src/services/iotRawRetention.js');
   for (const sql of IOT_MIGRATION_STATEMENTS) await query(sql);
+  for (const sql of RADAR_MIGRATION_STATEMENTS) await query(sql);
+  const series = CBTI_MIGRATION_STATEMENTS.find(sql => sql.startsWith('CREATE TABLE IF NOT EXISTS radar_realtime_series'));
+  assert.ok(series);
+  await query(series);
   await query(`INSERT INTO iot_products (product_key, name) VALUES
     ('cis_ip', '枕头'), ('cis_ib', '床垫'), ('br_mattress', '厂家云')`);
 });
@@ -67,10 +73,11 @@ async function remaining(sn: string) {
 }
 
 test('retention configuration is disabled by default and enforces the minimum safe cutoff', () => {
-  for (const invalid of ['', ' ', '3', '-9', '366', '4.1', 'unlimited']) {
+  for (const invalid of ['', ' ', '2', '-9', '366', '4.1', 'unlimited']) {
     assert.equal(retention.iotRawRetentionDays(invalid), null);
   }
   assert.equal(retention.iotRawRetentionDays('4'), 4);
+  assert.equal(retention.iotRawRetentionDays('3'), 3);
   assert.equal(retention.iotRawRetentionDays(' 365 '), 365);
 });
 
@@ -103,7 +110,6 @@ test('CIS deletes only recognized old telemetry processed by the epoch cursor an
   const unprocessed = await packet(sn, telemetry);
   const withoutCursor = await packet(other, telemetry);
 
-  assert.equal(await retention.purgeIotRawTelemetryBatch(sn, 3, now), 0);
   assert.equal(await retention.purgeIotRawTelemetryBatch(sn, 4, now, 0), 0);
   assert.equal(await retention.purgeIotRawTelemetryBatch(sn, 4, now), 1);
   const after = await remaining(sn);
@@ -113,6 +119,35 @@ test('CIS deletes only recognized old telemetry processed by the epoch cursor an
   assert.equal(await retention.purgeIotRawTelemetryBatch(other, 4, now), 0);
   assert.deepEqual(await remaining(other), [withoutCursor]);
   assert.equal((await query('SELECT 1 FROM iot_messages_latest WHERE sn = $1 AND topic = $2', [sn, latestTopic])).rows.length, 1);
+});
+
+test('72-hour policy waits for the nightly report and retains telemetry counts and a structured command', async () => {
+  const sn = 'RETAIN72H01';
+  const time = now - 3 * day - 3_660_000;
+  await device(sn);
+  const oldId = await packet(sn, telemetry, time);
+  const commandId = await packet(sn, {params: {socketStatus: {status: 1}}}, time + 1000, 'thing/service/invoke');
+  const freshId = await packet(sn, telemetry, now - 3 * day + 1000);
+  await consumed(sn, freshId);
+  await feature(sn, time);
+  assert.equal(await retention.purgeIotRawTelemetryBatch(sn, 3, now), 1);
+  assert.deepEqual(await remaining(sn), [oldId, freshId]);
+  const firstMs = Math.floor(time / 30_000) * 30_000;
+  await query("INSERT INTO iot_sleep_sessions (sn, night_date, evidence_json) VALUES ($1, '2026-12-06', $2::jsonb)",
+    [sn, JSON.stringify({featureWindow:{firstMs, endMs:firstMs + 30_000, count:1}})]);
+  assert.equal(await retention.purgeIotRawTelemetryBatch(sn, 3, now), 1);
+  assert.deepEqual(await remaining(sn), [freshId]);
+  const { rows: [row] } = await query('SELECT packet_count,upstream_count,sparse_minutes FROM iot_telemetry_hour_archive WHERE sn=$1',[sn]);
+  assert.deepEqual(row, {packet_count: 2, upstream_count: 1, sparse_minutes: 1});
+  const events = await query('SELECT packet_id::text,kind,details FROM iot_telemetry_events WHERE sn=$1 ORDER BY packet_id',[sn]);
+  assert.deepEqual(events.rows, [
+    {packet_id:oldId, kind:'occupancy_snapshot', details:{state:'occupied'}},
+    {packet_id:commandId, kind:'command', details:{operation:'socketStatus',status:1}},
+  ]);
+  const lateId = await packet(sn, telemetry, time + 2000);
+  await query('UPDATE iot_sleep_epoch_cursor SET last_message_id=$2 WHERE sn=$1', [sn,lateId]);
+  assert.equal(await retention.purgeIotRawTelemetryBatch(sn, 3, now), 0);
+  assert.deepEqual(await remaining(sn), [freshId, lateId]);
 });
 
 test('retention removes at most the requested batch, oldest first, across repeated runs', async () => {
@@ -151,4 +186,49 @@ test('vendor mirror retention preserves reports, unusual states, alarms and uncl
   const command = await vendorPacket({ isbed: 0 }, 'thing/service/configure');
   assert.equal(await retention.purgeIotRawTelemetryBatch(sn, 4, now), 2);
   assert.deepEqual(await remaining(sn), [noField, hybridUnknown, acquiring, fault, abnormal, legacyAlarm, event, report, command]);
+});
+
+test('72-hour vendor cleanup requires the feature for the same device and side', async () => {
+  const sn = 'RETAINVND72';
+  const mac = 'ABCDEF123456';
+  const time = now - 3 * day - 3_660_000;
+  const source = new Date(time);
+  const at = new Date(Math.floor(time/30_000)*30_000);
+  await device(sn, 'br_mattress');
+  await query("INSERT INTO radar_vendor_identity(mac,iot_sn) VALUES($1,$2)", [mac,sn]);
+  const right = await packet(sn, {mac,isbed:0,timeStamp:source.toISOString()}, time, 'up/telemetry/side_2','br_mattress');
+  await query("INSERT INTO radar_realtime_series(mac,radar_number,bucket_at,samples) VALUES($1,1,$2,1)", [mac,at]);
+  assert.equal(await retention.purgeIotRawTelemetryBatch(sn,3,now), 0);
+  await query("INSERT INTO radar_realtime_series(mac,radar_number,bucket_at,samples) VALUES($1,2,$2,1)", [mac,at]);
+  assert.equal(await retention.purgeIotRawTelemetryBatch(sn,3,now), 1);
+  assert.deepEqual(await remaining(sn), []);
+  const {rows:[event]}=await query('SELECT side,details FROM iot_telemetry_events WHERE packet_id=$1',[right]);
+  assert.deepEqual(event, {side:2,details:{state:'idle'}});
+});
+
+test('archive failure leaves both raw packets and the unsealed hour intact', async () => {
+  const sn = 'FAILARCHIVE1';
+  const time = now - 3 * day - 3_660_000;
+  await device(sn);
+  const id = await packet(sn, {params:{socketStatus:{status:1}}}, time,'thing/service/invoke');
+  await query("ALTER TABLE iot_telemetry_events ADD CONSTRAINT reject_archive_test CHECK (sn <> 'FAILARCHIVE1')");
+  await assert.rejects(retention.purgeIotRawTelemetryBatch(sn,3,now), /reject_archive_test/);
+  assert.deepEqual(await remaining(sn), [id]);
+  assert.equal((await query('SELECT 1 FROM iot_telemetry_hour_archive WHERE sn=$1',[sn])).rows.length,0);
+});
+
+test('a protected vendor packet does not starve later eligible batches', async () => {
+  const sn = 'VENDORPACING1';
+  const mac = 'ABCDEF123457';
+  const time = now - 3 * day - 3_660_000;
+  const timeStamp = new Date(time).toISOString();
+  const bucket = new Date(Math.floor(time/30_000)*30_000);
+  await device(sn, 'br_mattress');
+  await query("INSERT INTO radar_vendor_identity(mac,iot_sn) VALUES($1,$2)", [mac,sn]);
+  const protectedId = await packet(sn,{mac,isbed:0,timeStamp}, time, 'up/telemetry/side_1','br_mattress');
+  await packet(sn,{mac,isbed:1,timeStamp}, time + 1000, 'up/telemetry/side_2','br_mattress');
+  await query("INSERT INTO radar_realtime_series(mac,radar_number,bucket_at,samples) VALUES($1,2,$2,1)", [mac,bucket]);
+  assert.equal(await retention.purgeIotRawTelemetryBatch(sn,3,now,1),0);
+  assert.equal(await retention.purgeIotRawTelemetryBatch(sn,3,now,1),1);
+  assert.deepEqual(await remaining(sn),[protectedId]);
 });

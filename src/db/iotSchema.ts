@@ -1,5 +1,6 @@
 import { IOT_MONITOR_MIGRATION_STATEMENTS } from './iotMonitorSchema.js';
 import { IOT_REPORTING_MIGRATION_STATEMENTS } from './iotReportingSchema.js';
+import { IOT_ARCHIVE_MIGRATION_STATEMENTS } from './iotArchiveSchema.js';
 
 /** Keep in sync with sleep-mqtt/auth/src/schema.ts */
 export const IOT_MIGRATION_STATEMENTS = [
@@ -112,4 +113,5 @@ export const IOT_MIGRATION_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_iot_sleep_sessions_retention ON iot_sleep_sessions (night_date, sn)`,
   ...IOT_MONITOR_MIGRATION_STATEMENTS,
   ...IOT_REPORTING_MIGRATION_STATEMENTS,
+  ...IOT_ARCHIVE_MIGRATION_STATEMENTS,
 ];

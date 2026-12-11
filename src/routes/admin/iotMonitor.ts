@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { hasPermission } from '../../lib/adminJwt.js';
 import { requireAdminAuth, requireAdminPermission, type AdminVariables } from '../../middleware/adminAuth.js';
 import { isValidIotSn, normalizeIotSn } from '../../services/iot.js';
-import { MonitorError, monitorDevice, monitorList, monitorOverview, monitorPacket, monitorPackets, monitorUnbind } from '../../services/iotMonitor.js';
+import { MonitorError, monitorArchiveEvents, monitorDevice, monitorList, monitorOverview, monitorPacket, monitorPackets, monitorUnbind } from '../../services/iotMonitor.js';
 
 export const adminIotMonitorRoutes = new Hono<{ Variables: AdminVariables }>();
 const scope = z.enum(['formal', 'test', 'retired', 'reconcile']).default('formal');
@@ -43,8 +43,13 @@ adminIotMonitorRoutes.get('/devices',
 adminIotMonitorRoutes.get('/devices/:sn', zValidator('param', z.object({ sn })), async (c) => {
   const permissions = c.get('adminAuth').permissions;
   const seeAccount = hasPermission(permissions, 'iot:accounts');
-  return c.json(await monitorDevice(c.req.valid('param').sn, seeAccount, seeAccount && hasPermission(permissions, 'iot:unbind')));
+  return c.json(await monitorDevice(c.req.valid('param').sn, seeAccount,
+    seeAccount && hasPermission(permissions, 'iot:unbind'), hasPermission(permissions, 'iot:raw')));
 });
+
+adminIotMonitorRoutes.get('/devices/:sn/archive-events', requireAdminPermission('iot:raw'),
+  zValidator('param', z.object({ sn })), zValidator('query', z.object({ day: z.string().date() })),
+  async (c) => c.json({ events: await monitorArchiveEvents(c.req.valid('param').sn, c.req.valid('query').day) }));
 
 adminIotMonitorRoutes.get('/devices/:sn/messages',
   zValidator('param', z.object({ sn })),

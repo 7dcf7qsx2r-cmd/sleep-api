@@ -197,6 +197,7 @@ export async function upsertRealtime(items: RadarRealtimeInput[]): Promise<numbe
 
 export const RADAR_SERIES_BUCKET_MS = 30_000;
 export const RADAR_SERIES_TTL_DAYS = 3;
+export const RADAR_FEATURE_RETENTION_DAYS = 90;
 
 /** isbed：1 有人、0 无人；11 分析中、21 设备异常记为未知。 */
 function radarBedState(isbed: number | undefined): 'in' | 'out' | 'unknown' {
@@ -263,7 +264,7 @@ export async function purgeExpiredRadarSeries(): Promise<number> {
   );
   const res = await query(
     `DELETE FROM radar_realtime_series WHERE bucket_at < NOW() - ($1::text || ' days')::interval`,
-    [String(RADAR_SERIES_TTL_DAYS)],
+    [String(RADAR_FEATURE_RETENTION_DAYS)],
   );
   return res.rowCount ?? 0;
 }

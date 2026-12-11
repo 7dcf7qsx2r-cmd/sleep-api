@@ -5,6 +5,7 @@ import { withIotBindingLock } from './iot.js';
 import { IOT_WATCH_PRODUCT_LABEL, shortTopic } from './iotWatch.js';
 import { brokerReportingConnection } from './iotConnection.js';
 import { iotRawRetentionDays } from './iotRawRetention.js';
+import { listIotArchivedEvents, listIotDayArchives } from './iotTelemetryArchive.js';
 
 const DAY = 86_400_000;
 const SHANGHAI_OFFSET = 8 * 3_600_000;
@@ -328,12 +329,12 @@ function bindingVersion(rows: BindingRow[]) {
   return rows.length ? createHash('sha256').update(JSON.stringify(rows)).digest('hex') : null;
 }
 
-export async function monitorDevice(sn: string, seeAccount: boolean, canUnbind: boolean) {
+export async function monitorDevice(sn: string, seeAccount: boolean, canUnbind: boolean, canReadEvents = false) {
   const now = new Date();
   const [row] = await readInventory(now, 'formal', sn);
   const device = row ?? (await readInventory(now, 'reconcile', sn))[0];
   if (!device) throw new MonitorError('device_not_found', 404, '找不到该设备');
-  const [earliest, history, firmware] = await Promise.all([
+  const [earliest, history, firmware, archivedDays, archivedEvents] = await Promise.all([
     query<{ received_at: Date }>(`SELECT received_at FROM iot_messages
       WHERE sn = $1 AND iot_monitor_direction(topic) = 'up' ORDER BY received_at, id LIMIT 1`, [sn]),
     query<{ created_at: Date; username: string | null; reason: string | null }>(
@@ -348,12 +349,21 @@ export async function monitorDevice(sn: string, seeAccount: boolean, canUnbind: 
          AND COALESCE(raw_json->'params'->>'firmwareVer', raw_json->>'firmwareVer',
                       raw_json->'params'->>'softwareVersion', raw_json->>'softwareVersion') IS NOT NULL
        ORDER BY received_at DESC LIMIT 1`, [sn, device.product_key]),
+    listIotDayArchives(sn, device.product_key),
+    canReadEvents ? listIotArchivedEvents(sn, device.product_key) : Promise.resolve([]),
   ]);
-  return { ...shape(device, Number(now), seeAccount), earliestReportAt: ISO(earliest.rows[0]?.received_at),
+  return { ...shape(device, Number(now), seeAccount), archivedDays, archivedEvents, earliestReportAt: ISO(earliest.rows[0]?.received_at),
     firmwareVersion: firmware.rows[0]?.version.slice(0, 80) ?? null,
     bindingVersion: canUnbind && device.binding_rows ? bindingVersion(device.binding_rows) : null,
     audit: history.rows.map((event) => ({ at: ISO(event.created_at), operator: canUnbind ? event.username : null,
       reason: canUnbind ? event.reason : null })) };
+}
+
+export async function monitorArchiveEvents(sn: string, day: string) {
+  const [registered] = await readInventory(new Date(), 'formal', sn);
+  const device = registered ?? (await readInventory(new Date(), 'reconcile', sn))[0];
+  if (!device) throw new MonitorError('device_not_found', 404, '找不到该设备');
+  return listIotArchivedEvents(sn, device.product_key, day);
 }
 
 export async function monitorUnbind(sn: string, expectedVersion: string, reason: string, adminUserId: string, ip?: string) {
