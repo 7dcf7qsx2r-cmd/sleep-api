@@ -1,0 +1,66 @@
+tests/pressure-rewards.test.ts
+  9251921a5c398f95 1-112,116-129,131
+  1bc98e1e8cc9682d 113-115,130
+src/routes/energy.ts
+  0a716f8840af18bc 11-12,111-118,120-140,159-161
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.6",
+  "base_commit_sha": "2065b95f42b3584479aaae73a623d5f73bb8e085",
+  "prompts": {
+    "0a716f8840af18bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-11-23T18-04-58-01a1d39f-ea4c-7b52-ab74-41d78e062092_01a207dd-af08-76f0-8a9c-771110acd80d",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 35,
+      "total_deletions": 0,
+      "accepted_lines": 35,
+      "overriden_lines": 0
+    },
+    "1bc98e1e8cc9682d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-15T21-10-05-01a279d3-0fca-7830-ae65-f7fb93ad34e5",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 4,
+      "total_deletions": 1,
+      "accepted_lines": 4,
+      "overriden_lines": 0
+    },
+    "416706782adb2f67": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-16T09-37-26-01a27c7f-4b89-7253-ba04-36f804eb5d5e",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 115,
+      "total_deletions": 5,
+      "accepted_lines": 112,
+      "overriden_lines": 4,
+      "messages_url": "https://gitai.cvte.com/cas/b0a48b61c0aeb17e057312b647585f95898d6f21ab25a76588a1cdbfad290cb8"
+    },
+    "9251921a5c398f95": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-15T21-09-52-01a279d2-df23-7d03-9073-d7de134e6c20",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 129,
+      "total_deletions": 0,
+      "accepted_lines": 127,
+      "overriden_lines": 0
+    }
+  }
+}
