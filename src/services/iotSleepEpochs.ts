@@ -4,6 +4,7 @@ import {
   EPOCH_MS,
   IOT_SLEEP_TTL_DAYS,
   PILLOW_PRODUCT_KEY,
+  QUALITY_MIN_SAMPLES,
   RESP_WINDOW_MS,
   SLEEP_PRODUCT_KEYS,
   aggregatePillowEpoch,
@@ -28,7 +29,7 @@ import {
   type PillowSleepEstimate,
 } from './iotSleepEstimate.js';
 import { computeSleepDepthSeries } from './iotSleepDepth.js';
-import { addCivilDays, sleepNightDate, toDateOnly } from '../utils/civilDate.js';
+import { addCivilDays, sleepDisplayNightDate, sleepNightDate, toDateOnly } from '../utils/civilDate.js';
 
 const CATCHUP_BATCH = 5_000;
 const CATCHUP_MAX_BATCHES = 8;
@@ -562,9 +563,13 @@ export async function listSleepEpochs(sn: string, nightDate: string, from?: Date
 }
 
 export async function getSleepSession(sn: string, nightDate: string, q = query): Promise<PillowSleepSession | null> {
+  return (await listSleepSessions(sn, [nightDate], q))[0] ?? null;
+}
+
+async function listSleepSessions(sn: string, dates: string[], q = query): Promise<PillowSleepSession[]> {
   const { rows } = await q<{
     sn: string;
-    night_date: Date | string;
+    night_date: string;
     product_key: string;
     sleep_start: Date | string | null;
     sleep_end: Date | string | null;
@@ -581,19 +586,17 @@ export async function getSleepSession(sn: string, nightDate: string, q = query):
     computed_at: Date | string;
     evidence_json: (ReturnType<typeof sleepEvidence> & { featureWindow?: FeatureWindow }) | null;
   }>(
-    `SELECT sn, night_date, product_key, sleep_start, sleep_end,
+    `SELECT sn, night_date::text, product_key, sleep_start, sleep_end,
             duration_minutes, deep_minutes, light_minutes, rem_minutes, awake_minutes,
             awakenings, avg_heart_rate, avg_breath_rate, confidence, source, computed_at, evidence_json
      FROM iot_sleep_sessions
-     WHERE sn = $1 AND night_date = $2::date`,
-    [sn, nightDate],
+     WHERE sn = $1 AND night_date = ANY($2::date[])`,
+    [sn, dates],
   );
-  const row = rows[0];
-  if (!row) return null;
-  return {
+  return rows.map((row) => ({
     sn: row.sn,
     productKey: row.product_key,
-    nightDate: toDateOnly(row.night_date) ?? nightDate,
+    nightDate: row.night_date,
     sleepStart: row.sleep_start ? new Date(row.sleep_start).toISOString() : null,
     sleepEnd: row.sleep_end ? new Date(row.sleep_end).toISOString() : null,
     durationMinutes: Number(row.duration_minutes),
@@ -608,7 +611,7 @@ export async function getSleepSession(sn: string, nightDate: string, q = query):
     source: isSleepProductKey(row.source) ? row.source : PILLOW_PRODUCT_KEY,
     computedAt: new Date(row.computed_at).toISOString(),
     ...row.evidence_json,
-  };
+  }));
 }
 
 export function serializeSleepEpoch(
@@ -731,9 +734,12 @@ export async function getOwnedSleepEpochs(
   nightDate: string,
 ): Promise<ReturnType<typeof serializeSleepEpoch>[]> {
   const id = requireSn(sn);
-  const { boundAt } = await requireOwnedIotBinding(userId, id);
-  const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + FEATURE_INPUT_LOOKBACK_MS));
-  return serializeSleepEpochsWithDepth(rows);
+  await requireOwnedIotBinding(userId, id);
+  return withIotBindingLock(id, async (q) => {
+    const { boundAt } = await requireOwnedIotBinding(userId, id, q);
+    const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + FEATURE_INPUT_LOOKBACK_MS), q);
+    return serializeSleepEpochsWithDepth(rows);
+  });
 }
 
 function cachedNightIsOwned(cached: PillowSleepSession, nightDate: string, boundAt: Date): boolean {
@@ -764,16 +770,92 @@ export async function getOwnedSleepSummary(
   await requireOwnedIotBinding(userId, id);
   return withIotBindingLock(id, async (q) => {
     const { boundAt } = await requireOwnedIotBinding(userId, id, q);
-    const rows = await listSleepEpochs(id, nightDate, new Date(boundAt.getTime() + FEATURE_INPUT_LOOKBACK_MS), q);
-    const cached = await getSleepSession(id, nightDate, q);
-    if (cached && cachedNightIsOwned(cached, nightDate, boundAt) && !coversCachedNight(featureWindow(rows), cached)) {
-      return serializeSleepSession(cached);
-    }
-    if (!rows.length) return null;
-    // 当前绑定从这晚中途开始时，仅根据可读范围内的特征重算。
-    const key = rows[0]!.productKey;
-    const estimate = estimatePillowSleep(rows, nightDate, isSleepProductKey(key) ? key : PILLOW_PRODUCT_KEY);
-    return serializeSleepSession({ sn: id, productKey: estimate.source, computedAt: new Date().toISOString(), ...estimate });
+    const { summary } = await readOwnedNight(id, nightDate, boundAt, q);
+    return summary ? serializeSleepSession(summary) : null;
+  });
+}
+
+// #1 Never return another binding's summary, even if the user acquired this device during the same night.
+async function readOwnedNight(sn: string, nightDate: string, boundAt: Date, q: typeof query) {
+  const rows = await listSleepEpochs(sn, nightDate, new Date(boundAt.getTime() + FEATURE_INPUT_LOOKBACK_MS), q);
+  const cached = await getSleepSession(sn, nightDate, q);
+  if (cached && cachedNightIsOwned(cached, nightDate, boundAt) && !coversCachedNight(featureWindow(rows), cached)) {
+    return { summary: cached, rows: [], summaryOnly: true };
+  }
+  if (!rows.length) return { summary: null, rows, summaryOnly: false };
+  const key = rows[0]!.productKey;
+  const estimate = estimatePillowSleep(rows, nightDate, isSleepProductKey(key) ? key : PILLOW_PRODUCT_KEY);
+  return { summary: { sn, productKey: estimate.source, computedAt: new Date().toISOString(), ...estimate },
+    rows, summaryOnly: false };
+}
+
+function historyState(summary: PillowSleepSession | null, hasEpochs: boolean) {
+  if (summary) {
+    if (summary.durationMinutes > 0) return 'sleep_detected';
+    return summary.observedMinutes === 0 ? 'insufficient_samples' : 'no_sleep_detected';
+  }
+  return hasEpochs ? 'has_data' : 'no_data';
+}
+
+export async function getOwnedSleepHistoryDetail(userId: string, sn: string, nightDate: string) {
+  const id = requireSn(sn);
+  await requireOwnedIotBinding(userId, id);
+  return withIotBindingLock(id, async (q) => {
+    const { boundAt } = await requireOwnedIotBinding(userId, id, q);
+    const { summary, rows, summaryOnly } = await readOwnedNight(id, nightDate, boundAt, q);
+    return {
+      sn: id,
+      nightDate,
+      status: !summaryOnly && rows.length && !summary?.durationMinutes &&
+        !rows.some((row) => row.quality === 'ok' && row.sampleCount >= QUALITY_MIN_SAMPLES)
+        ? 'insufficient_samples' : historyState(summary, rows.length > 0),
+      detailStatus: summaryOnly ? 'summary_only' : rows.length ? 'available' : 'none',
+      summary: summary ? serializeSleepSession(summary) : null,
+      epochs: serializeSleepEpochsWithDepth(rows),
+    };
+  });
+}
+
+export async function listOwnedSleepHistory(userId: string, sn: string, before?: string, limit = 7, now = new Date()) {
+  const id = requireSn(sn);
+  await requireOwnedIotBinding(userId, id);
+  return withIotBindingLock(id, async (q) => {
+    const { boundAt } = await requireOwnedIotBinding(userId, id, q);
+    const readableFrom = new Date(boundAt.getTime() + FEATURE_INPUT_LOOKBACK_MS);
+    const latestNightDate = sleepDisplayNightDate(now);
+    const featureDays = retentionDays(process.env.IOT_SLEEP_FEATURE_RETENTION_DAYS, 90, 4, 365);
+    const reportDays = Math.max(featureDays, retentionDays(process.env.IOT_SLEEP_REPORT_RETENTION_DAYS, 365, 4, 730));
+    const firstRetained = addCivilDays(sleepNightDate(now), -reportDays);
+    const firstBound = sleepNightDate(readableFrom);
+    const firstNightDate = firstBound >= firstRetained ? firstBound : firstRetained;
+    const upper = before && before <= latestNightDate ? addCivilDays(before, -1) : latestNightDate;
+    const dates: string[] = [];
+    for (let day = upper; dates.length < limit && day >= firstNightDate; day = addCivilDays(day, -1)) dates.push(day);
+    const nextBefore = dates.length && dates.at(-1)! > firstNightDate ? dates.at(-1)! : null;
+    if (!dates.length) return { latestNightDate, firstNightDate, nights: [], nextBefore };
+
+    // #2 An indexed existence check per date avoids pulling epoch timelines or replaying the classifier for the list.
+    const { rows: available } = await q<{night_date: string; has_epochs: boolean}>(`
+      SELECT dates.night_date::text, EXISTS (
+        SELECT 1 FROM iot_sleep_epochs e WHERE e.sn=$1 AND e.night_date=dates.night_date AND e.epoch_start >= $3
+      ) AS has_epochs
+      FROM unnest($2::date[]) AS dates(night_date)`, [id, dates, readableFrom]);
+    const epochs = new Map(available.map(({ night_date, has_epochs }) => [night_date, has_epochs]));
+    const summaries = new Map((await listSleepSessions(id, dates, q))
+      .filter((summary) => cachedNightIsOwned(summary, summary.nightDate, boundAt))
+      .map((summary) => [summary.nightDate, summary]));
+    return {
+      latestNightDate,
+      firstNightDate,
+      nextBefore,
+      nights: dates.map((nightDate) => {
+        const summary = summaries.get(nightDate) ?? null;
+        const hasEpochs = epochs.get(nightDate) ?? false;
+        return { nightDate, status: historyState(summary, hasEpochs),
+          durationMinutes: summary && summary.durationMinutes > 0 ? summary.durationMinutes : null,
+          summaryOnly: !!summary && !hasEpochs };
+      }),
+    };
   });
 }
 

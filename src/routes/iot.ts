@@ -12,7 +12,7 @@ import {
   listOwnedIotMessages,
   unbindIotDevice,
 } from '../services/iot.js';
-import { getOwnedSleepEpochs, getOwnedSleepSummary } from '../services/iotSleepEpochs.js';
+import { getOwnedSleepEpochs, getOwnedSleepHistoryDetail, getOwnedSleepSummary, listOwnedSleepHistory } from '../services/iotSleepEpochs.js';
 import { getOwnedReportingPolicy, setOwnedReportingPolicy } from '../services/iotReportingPolicy.js';
 import { sleepDisplayNightDate } from '../utils/civilDate.js';
 
@@ -27,6 +27,7 @@ function requireUser(c: { get: (key: 'auth') => { sub: string; type: string } })
 }
 
 const snParam = z.string().min(3).max(64);
+const iotNightDate = z.string().date().refine((value) => !value.startsWith('0000'));
 
 function bindErrorStatus(err: IotBindError): 400 | 404 | 409 | 503 {
   if (err.code === 'already_bound') return 409;
@@ -121,10 +122,11 @@ iotRoutes.get('/devices/:sn/sleep-epochs', async (c) => {
   if (!userId) return c.json({ error: 'guest_not_allowed', message: '请先登录' }, 403);
   const sn = c.req.param('sn');
   const nightDate = c.req.query('nightDate') || sleepDisplayNightDate();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(nightDate)) {
+  if (!iotNightDate.safeParse(nightDate).success) {
     return c.json({ error: 'invalid_date', message: 'nightDate 需为 YYYY-MM-DD' }, 400);
   }
   try {
+    c.header('Cache-Control', 'no-store');
     const epochs = await getOwnedSleepEpochs(userId, sn, nightDate);
     return c.json({ sn: sn.toUpperCase(), nightDate, epochs });
   } catch (err) {
@@ -140,10 +142,11 @@ iotRoutes.get('/devices/:sn/sleep-summary', async (c) => {
   if (!userId) return c.json({ error: 'guest_not_allowed', message: '请先登录' }, 403);
   const sn = c.req.param('sn');
   const nightDate = c.req.query('nightDate') || sleepDisplayNightDate();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(nightDate)) {
+  if (!iotNightDate.safeParse(nightDate).success) {
     return c.json({ error: 'invalid_date', message: 'nightDate 需为 YYYY-MM-DD' }, 400);
   }
   try {
+    c.header('Cache-Control', 'no-store');
     const summary = await getOwnedSleepSummary(userId, sn, nightDate);
     return c.json({ summary });
   } catch (err) {
@@ -153,6 +156,36 @@ iotRoutes.get('/devices/:sn/sleep-summary', async (c) => {
     throw err;
   }
 });
+
+iotRoutes.get('/devices/:sn/sleep-history',
+  zValidator('query', z.object({ before: iotNightDate.optional(), limit: z.coerce.number().int().min(1).max(14).default(7) })),
+  async (c) => {
+    const userId = requireUser(c);
+    if (!userId) return c.json({ error: 'guest_not_allowed', message: '请先登录' }, 403);
+    const { before, limit } = c.req.valid('query');
+    c.header('Cache-Control', 'no-store');
+    try {
+      return c.json(await listOwnedSleepHistory(userId, c.req.param('sn'), before, limit));
+    } catch (err) {
+      if (err instanceof IotBindError) return c.json({ error: err.code, message: err.message }, bindErrorStatus(err));
+      throw err;
+    }
+  });
+
+iotRoutes.get('/devices/:sn/sleep-history/:nightDate',
+  zValidator('param', z.object({ sn: snParam, nightDate: iotNightDate })),
+  async (c) => {
+    const userId = requireUser(c);
+    if (!userId) return c.json({ error: 'guest_not_allowed', message: '请先登录' }, 403);
+    const { sn, nightDate } = c.req.valid('param');
+    c.header('Cache-Control', 'no-store');
+    try {
+      return c.json(await getOwnedSleepHistoryDetail(userId, sn, nightDate));
+    } catch (err) {
+      if (err instanceof IotBindError) return c.json({ error: err.code, message: err.message }, bindErrorStatus(err));
+      throw err;
+    }
+  });
 
 iotRoutes.get('/devices/:sn/messages', async (c) => {
   const userId = requireUser(c);
