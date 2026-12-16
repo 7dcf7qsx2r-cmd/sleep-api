@@ -1,0 +1,25 @@
+tests/night-seed-ledger.test.ts
+  416706782adb2f67 1-112
+src/routes/ai.ts
+  416706782adb2f67 25,228-247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.6",
+  "base_commit_sha": "2535f5aed6fdc348f41b1ed859323d45185ff62b",
+  "prompts": {
+    "416706782adb2f67": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-16T09-37-26-01a27c7f-4b89-7253-ba04-36f804eb5d5e",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 115,
+      "total_deletions": 0,
+      "accepted_lines": 115,
+      "overriden_lines": 0
+    }
+  }
+}
