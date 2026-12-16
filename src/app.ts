@@ -10,6 +10,7 @@ import { energyRoutes } from './routes/energy.js';
 import { shopRoutes } from './routes/shop.js';
 import { socialRoutes } from './routes/social.js';
 import { gardenRoutes } from './routes/garden.js';
+import { nightSeedRoutes } from './routes/nightSeed.js';
 import { pushRoutes } from './routes/push.js';
 import { radarRoutes } from './routes/radar.js';
 import { iotRoutes } from './routes/iot.js';
@@ -53,6 +54,7 @@ export function createApp() {
   app.route('/shop', shopRoutes);
   app.route('/social', socialRoutes);
   app.route('/social/garden', gardenRoutes);
+  app.route('/night-seeds', nightSeedRoutes);
   app.route('/push', pushRoutes);
   app.route('/api/radar', radarRoutes);
   app.route('/iot', iotRoutes);

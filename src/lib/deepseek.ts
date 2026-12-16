@@ -53,8 +53,6 @@ export async function callDeepSeek(options: DeepSeekCallOptions): Promise<DeepSe
       signal: controller.signal,
     });
 
-    clearTimeout(timeoutId);
-
     if (!response.ok) {
       console.warn(`[DeepSeek] HTTP ${response.status}`);
       return { text: fallback, isFallback: true, latencyMs: Date.now() - start };
@@ -71,9 +69,11 @@ export async function callDeepSeek(options: DeepSeekCallOptions): Promise<DeepSe
       latencyMs: Date.now() - start,
     };
   } catch (err) {
-    clearTimeout(timeoutId);
-    const message = err instanceof Error ? err.message : String(err);
-    console.warn('[DeepSeek] error:', message);
+    // #8 响应解析异常有可能带出模型原文，日志只记录类型。
+    console.warn('[DeepSeek] error:', err instanceof Error ? err.name : 'unknown');
     return { text: fallback, isFallback: true, latencyMs: Date.now() - start };
+  } finally {
+    // #8 fetch 返回响应头时响应体可能还在传输，直到读取结束才解除超时。
+    clearTimeout(timeoutId);
   }
 }

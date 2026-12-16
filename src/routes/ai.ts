@@ -15,12 +15,14 @@ import { synthesizeTts } from '../services/ttsSynthesis.js';
 import { transcribeSiliconFlowAudio } from '../lib/siliconflowStt.js';
 import {
   checkAndIncrement,
+  consumeQuota,
   getQuotaSnapshot,
 } from '../services/quota.js';
 import { consumeVoiceAttempt, realtimeAsrDigest, reserveVoiceQuota } from '../services/voiceQuota.js';
 import { ownerFromAuth } from '../lib/owner.js';
 import { loadSleepNights } from '../services/sleepNights.js';
 import { generateHomeDailyInsight } from '../services/homeInsight.js';
+import { greetNightSeed, nightSeedRequest, suggestNightSeed } from '../services/nightSeedSuggestion.js';
 import {
   companionSemanticInputSchema,
   planCompanionSemantics,
@@ -220,6 +222,27 @@ aiRoutes.post(
     };
     const insight = await generateHomeDailyInsight(input);
     return c.json({ insight });
+  },
+);
+
+// #7 #8 入夜只收一句话，次晨只收素材与生长阶段。沿用 AI 身份和计数，不写入会话或花园。
+aiRoutes.post(
+  '/night-seed',
+  async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    await next();
+  },
+  bodyLimit({ maxSize: 2048, onError: c => c.json({ error: 'invalid_night_seed_request' }, 413) }),
+  async (c) => {
+    const body = nightSeedRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: 'invalid_night_seed_request' }, 400);
+    const auth = c.get('auth');
+    const allowModel = async () =>
+      Boolean(config.deepseekApiKey) && consumeQuota(auth.type, auth.sub, 'chat', 1);
+    const result = 'text' in body.data
+      ? await suggestNightSeed(body.data.text, allowModel)
+      : await greetNightSeed(body.data, allowModel);
+    return c.json(result);
   },
 );
 
