@@ -1,4 +1,4 @@
-import { query, pool, type SqlQuery } from '../db/client.js';
+import { query, pool, withTransaction, type SqlQuery } from '../db/client.js';
 import { getTaskDef, ENERGY_TASKS } from '../config/energyTasks.js';
 import {
   ensureEnergyAccount,
@@ -83,7 +83,7 @@ async function resetDailyEarnedIfNeeded(
 }
 
 async function getEnergyAccountWithClient(
-  client: import('pg').PoolClient,
+  client: { query: SqlQuery },
   userId: string,
 ): Promise<EnergyAccountDto> {
   const row = await client.query<{
@@ -647,6 +647,84 @@ export const ENERGY_CLAIM_TYPES = new Set([
   'cbti_adherence_week',
 ]);
 
+const PRESSURE_DAILY_MAX = 3;
+const pressureTiers = [1, 2, 3];
+type PressureReason = 'awarded' | 'already_claimed' | 'game_cap' | 'daily_cap' | 'expired';
+type PressureAction = { kind: 'read'; date?: string }
+  | { kind: 'legacy'; date: string; amount: number }
+  | { kind: 'tier'; date: string; tier: number };
+type PressureStatus = {
+  date: string; serverDate: string; claimedTiers: number[]; todayEarned: number; dailyRemaining: number;
+  account: EnergyAccountDto;
+};
+type PressureReceipt = PressureStatus & { earned: number; reason: PressureReason };
+
+export function validPressureDate(date: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(date)
+    && Number.isFinite(Date.parse(date))
+    && new Date(date).toISOString().slice(0, 10) === date;
+}
+
+/** #9, #14, #20: one locked ledger for both the original 3 SE payment and
+ * the new 1 SE tiers. The only valid sources are generated here. */
+export function pressureReward(userId: string, action: Extract<PressureAction, { kind: 'read' }>): Promise<PressureStatus>;
+export function pressureReward(userId: string, action: Exclude<PressureAction, { kind: 'read' }>): Promise<PressureReceipt>;
+export async function pressureReward(userId: string, action: PressureAction): Promise<PressureStatus | PressureReceipt> {
+  if ((action.date != null && !validPressureDate(action.date))
+    || (action.kind === 'tier' && !pressureTiers.includes(action.tier))
+    || (action.kind === 'legacy' && action.amount !== PRESSURE_DAILY_MAX)) {
+    throw new Error('invalid_pressure_claim');
+  }
+  return withTransaction(async (q) => {
+    await q(`INSERT INTO energy_accounts (user_id, balance, total_earned)
+             VALUES ($1, 0, 0) ON CONFLICT (user_id) DO NOTHING`, [userId]);
+    await q('SELECT user_id FROM energy_accounts WHERE user_id = $1 FOR UPDATE', [userId]);
+    // Check the date after the lock, including a request queued across midnight.
+    const serverDate = todayStr();
+    const date = action.date ?? serverDate;
+    await q(`UPDATE energy_accounts SET daily_earned = 0, daily_earned_date = $2::date,
+                 version = version + 1, updated_at = NOW()
+             WHERE user_id = $1 AND daily_earned_date IS DISTINCT FROM $2::date`, [userId, serverDate]);
+    const account = await getEnergyAccountWithClient({ query: q }, userId);
+    const legacy = 'claim:dream_pressure_smash:' + date;
+    const keys = [legacy, ...pressureTiers.map((tier) => legacy + ':tier:' + tier)];
+    const { rows } = await q<{ source_id: string; amount: number }>(
+      `SELECT source_id, amount FROM energy_transactions WHERE user_id = $1
+       AND type = 'earn' AND amount > 0 AND source_id IN ($2, $3, $4, $5)`,
+      [userId, ...keys],
+    );
+    // Tiers are contiguous. A partial legacy receipt fills the earliest slots.
+    const todayEarned = Math.min(PRESSURE_DAILY_MAX, rows.reduce((sum, row) => sum + row.amount, 0));
+    const dailyRemaining = Math.max(0, account.dailyCap - account.dailyEarned);
+    const state = (added: number) => ({
+      date, serverDate, claimedTiers: pressureTiers.slice(0, todayEarned + added),
+      todayEarned: todayEarned + added, dailyRemaining: dailyRemaining - added,
+    });
+    // #8 Include the current wallet when reconciling a lost POST response.
+    const current = { ...state(0), account };
+    const unchanged = (reason: PressureReason) => ({ ...current, earned: 0, reason });
+    if (action.kind === 'read') return current;
+    if (date !== serverDate) return unchanged('expired');
+    const isTier = action.kind === 'tier';
+    const sourceId = isTier ? keys[action.tier] : legacy;
+    if (rows.some((row) => row.source_id === sourceId)) return unchanged('already_claimed');
+    if (todayEarned >= PRESSURE_DAILY_MAX) return unchanged('game_cap');
+    if (dailyRemaining <= 0) return unchanged('daily_cap');
+    if (isTier && action.tier <= todayEarned) return unchanged('already_claimed');
+    if (isTier && action.tier !== todayEarned + 1) throw new Error('pressure_tier_out_of_order');
+
+    const earned = Math.min(isTier ? 1 : PRESSURE_DAILY_MAX - todayEarned, dailyRemaining);
+    const description = isTier ? '压力粉碎室 · 第 ' + action.tier + ' 次能量' : '压力粉碎室 · 今晚的释放';
+    await q(`INSERT INTO energy_transactions (user_id, type, amount, description, source_id)
+             VALUES ($1, 'earn', $2, $3, $4)`, [userId, earned, description, sourceId]);
+    await q(`UPDATE energy_accounts SET balance = balance + $2, total_earned = total_earned + $2,
+               daily_earned = daily_earned + $2, version = version + 1, updated_at = NOW()
+             WHERE user_id = $1`, [userId, earned]);
+    return { ...state(earned), earned, reason: 'awarded' as const,
+      account: await getEnergyAccountWithClient({ query: q }, userId) };
+  });
+}
+
 export async function claimReward(
   userId: string,
   claimType: string,
@@ -657,6 +735,10 @@ export async function claimReward(
 ): Promise<{ earned: number; account: EnergyAccountDto }> {
   if (!ENERGY_CLAIM_TYPES.has(claimType)) {
     throw new Error(`invalid_claim_type:${claimType}`);
+  }
+  if (claimType === 'dream_pressure_smash') {
+    const receipt = await pressureReward(userId, { kind: 'legacy', date: sourceId, amount });
+    return { earned: receipt.earned, account: receipt.account };
   }
   const fullSourceId = `claim:${claimType}:${sourceId}`;
   const ignoreDailyCap = options?.ignoreDailyCap ?? claimType === 'achievement';

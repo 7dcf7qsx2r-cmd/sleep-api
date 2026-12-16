@@ -8,6 +8,8 @@ import {
   checkIn,
   completeTask,
   claimReward,
+  pressureReward,
+  validPressureDate,
   getTaskProgress,
   listTransactions,
   spendEnergy,
@@ -106,6 +108,36 @@ energyRoutes.post(
   },
 );
 
+// #9, #14: new clients cannot supply amounts, account IDs or free-form sources.
+const pressureDay = z.string().refine(validPressureDate);
+energyRoutes.get(
+  '/pressure-smash',
+  zValidator('query', z.object({ date: pressureDay.optional() }).strict()),
+  async (c) => {
+    const userId = requireUser(c);
+    if (!userId) return c.json({ error: 'guest_forbidden' }, 403);
+    c.header('Cache-Control', 'private, no-store');
+    return c.json(await pressureReward(userId, { kind: 'read', date: c.req.valid('query').date }));
+  },
+);
+
+energyRoutes.post(
+  '/pressure-smash',
+  zValidator('json', z.object({ date: pressureDay, tier: z.number().int().min(1).max(3) }).strict()),
+  async (c) => {
+    const userId = requireUser(c);
+    if (!userId) return c.json({ error: 'guest_forbidden' }, 403);
+    try {
+      return c.json(await pressureReward(userId, { kind: 'tier', ...c.req.valid('json') }));
+    } catch (error) {
+      if (error instanceof Error && error.message === 'pressure_tier_out_of_order') {
+        return c.json({ error: error.message }, 409);
+      }
+      throw error;
+    }
+  },
+);
+
 energyRoutes.post(
   '/claim',
   zValidator(
@@ -123,6 +155,10 @@ energyRoutes.post(
     const body = c.req.valid('json');
     if (!ENERGY_CLAIM_TYPES.has(body.claimType)) {
       return c.json({ error: 'invalid_claim_type', message: '未知奖励类型' }, 400);
+    }
+    if (body.claimType === 'dream_pressure_smash'
+      && (body.amount !== 3 || !validPressureDate(body.sourceId))) {
+      return c.json({ error: 'invalid_pressure_claim' }, 400);
     }
     const result = await claimReward(
       userId,
