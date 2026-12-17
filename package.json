@@ -17,6 +17,7 @@
     "integration": "tsx scripts/integration-p0-p1.ts",
     "integration:p2": "tsx scripts/integration-p2.ts",
     "verify:voice-profiles": "tsx scripts/verify-voice-profiles.ts",
+    "verify:coast-story": "node --import tsx src/scripts/verifyCoastStory.ts",
     "dev:docker": "bash scripts/dev-docker.sh",
     "worker": "tsx scripts/worker.ts",
     "integration:p3": "tsx scripts/integration-p3.ts"

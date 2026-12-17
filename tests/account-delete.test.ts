@@ -88,7 +88,8 @@ before(async () => {
   );
   await query(
     `INSERT INTO data_blobs (owner_type, owner_id, domain, data)
-     VALUES ('user', $1, 'profile', '{"nickname":"待注销"}')`,
+     VALUES ('user', $1, 'profile', '{"nickname":"待注销"}'),
+            ('user', $1, 'bedtime_story', '{"episodes":[{"id":"old"}],"coast":{"favorites":[{"id":"old","active":true}]}}')`,
     [USER_ID],
   );
   await query(`INSERT INTO cbti_plans (id, user_id) VALUES ('00000000-0000-4000-8000-0000000000e1', $1)`, [USER_ID]);

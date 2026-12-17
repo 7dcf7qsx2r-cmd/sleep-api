@@ -22,6 +22,7 @@ import { consumeVoiceAttempt, realtimeAsrDigest, reserveVoiceQuota } from '../se
 import { ownerFromAuth } from '../lib/owner.js';
 import { loadSleepNights } from '../services/sleepNights.js';
 import { generateHomeDailyInsight } from '../services/homeInsight.js';
+import { coastStoryRequest, generateCoastStory } from '../services/coastStory.js';
 import { greetNightSeed, nightSeedRequest, suggestNightSeed } from '../services/nightSeedSuggestion.js';
 import {
   companionSemanticInputSchema,
@@ -1138,6 +1139,29 @@ function parseBedtimeEpisodeJson(
     return null;
   }
 }
+
+// #1 #5 新编只消耗一次现有对话额度，不读写用户资料。没有可用新编时用端上原版。
+aiRoutes.post(
+  '/bedtime-story/coast',
+  async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    await next();
+  },
+  bodyLimit({ maxSize: 512, onError: c => c.json({ error: 'invalid_coast_request' }, 413) }),
+  async c => {
+    const body = coastStoryRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: 'invalid_coast_request' }, 400);
+    const { signal } = c.req.raw;
+    const unavailable = { content: null, isFallback: true };
+    if (!config.deepseekApiKey.trim() || signal.aborted) return c.json(unavailable);
+    const auth = c.get('auth');
+    const allowed = await consumeQuota(auth.type, auth.sub, 'chat', 1).catch(() => null);
+    if (allowed === null) return c.json(unavailable, 503);
+    if (!allowed) return c.json({ ...unavailable, error: 'quota_exceeded' }, 429);
+    const content = await generateCoastStory(body.data, signal);
+    return c.json({ content, isFallback: content === null });
+  },
+);
 
 aiRoutes.post(
   '/bedtime-story/episode',
