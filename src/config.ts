@@ -18,6 +18,28 @@ function csvEnv(name: string, fallback: string[]): string[] {
   return value.split(',').map((item) => item.trim()).filter(Boolean);
 }
 
+/** #5/#6 Only a unique, verified digest may override the existing vendor default. */
+export function parseRadarDeviceUtcOffsets(raw?: string): ReadonlyMap<string, string> {
+  const offsets = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const entry of raw?.split(',') ?? []) {
+    const [key, value, extra] = entry.trim().split('=');
+    const digest = key.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(digest)) continue;
+    // #6 Even a malformed repeat invalidates this device, regardless of order.
+    // Never log entries or accept plain MAC addresses as configuration keys.
+    if (seen.has(digest)) {
+      offsets.delete(digest);
+      continue;
+    }
+    seen.add(digest);
+    if (key !== digest || extra !== undefined || !value ||
+        !/^[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00)$/.test(value)) continue;
+    offsets.set(digest, value);
+  }
+  return offsets;
+}
+
 function parseReviewPhones(raw: string | undefined): string[] {
   if (raw === '') return [];
   const source = raw ?? '13800138000';
@@ -68,6 +90,7 @@ export const config = {
   },
   /** 仅在厂商确认无偏移时间对应的时区后配置，如 +08:00。 */
   radarVendorUtcOffset: process.env.RADAR_VENDOR_UTC_OFFSET?.trim() ?? '',
+  radarVendorDeviceUtcOffsets: parseRadarDeviceUtcOffsets(process.env.RADAR_VENDOR_DEVICE_UTC_OFFSETS),
   sms: {
     secretId: process.env.TENCENT_SMS_SECRET_ID ?? '',
     secretKey: process.env.TENCENT_SMS_SECRET_KEY ?? '',

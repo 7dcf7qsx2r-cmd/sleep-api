@@ -128,7 +128,16 @@ export async function loadDeviceEpochs(userId: string, device: CbtiDevice, fromM
   if (device.kind === 'radar') {
     const binding = await findRadarBinding(userId, device.id, device.radarNumber, q);
     if (!binding) return [];
-    const series = await listRealtimeSeries(binding.mac, Math.max(fromMs, new Date(binding.bound_at).getTime()), toMs, binding.radar_number, q);
+    // BR #4: device clocks can run ahead. A bucket containing even one sample
+    // received before this grant cannot safely be split between two owners.
+    const series = await listRealtimeSeries(
+      binding.mac, Math.max(fromMs, new Date(binding.bound_at).getTime()), toMs, binding.radar_number, q,
+      binding.br_grant_id ? binding.bound_at : undefined,
+    );
+    if (binding.br_grant_id) {
+      const current = await findRadarBinding(userId, binding.mac, binding.radar_number, q);
+      if (current?.br_grant_id !== binding.br_grant_id) return [];
+    }
     return series.map((s) => ({
       startMs: s.startMs,
       inBed: s.inBed,

@@ -28,10 +28,11 @@ export function factBindingId(kind: string, id: string, channel: string, boundAt
 /** 绑定信息来自各设备接入服务；未知协议设备保留在清单中，不能当作无设备。 */
 export async function listBoundFactDevices(userId: string, q: SqlQuery): Promise<BoundFactDevice[]> {
   const iot = await q<{ product_key: string; sn: string; model: string | null; alias: string | null; bound_at: Date | string }>(
-    'SELECT product_key, sn, model, alias, bound_at FROM iot_device_bindings WHERE user_id = $1 ORDER BY sn, product_key', [userId],
+    `SELECT product_key, sn, model, alias, bound_at FROM iot_device_bindings
+       WHERE user_id = $1 AND product_key <> 'br_mattress' ORDER BY sn, product_key`, [userId],
   );
   const radars = await q<{ mac: string; radar_number: number; bound_at: Date | string }>(
-    'SELECT mac, radar_number, bound_at FROM radar_device_bindings WHERE user_id = $1 ORDER BY mac, radar_number', [userId],
+    'SELECT mac, radar_number, bound_at FROM radar_authorized_bindings WHERE user_id = $1 ORDER BY mac, radar_number', [userId],
   );
   const devices: BoundFactDevice[] = [];
   for (const row of iot.rows) {

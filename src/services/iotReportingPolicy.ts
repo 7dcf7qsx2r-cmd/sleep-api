@@ -119,7 +119,10 @@ function validateSn(input: string) {
 
 async function owned(q: SqlQuery, userId: string, sn: string) {
   const row = await readDevice(q, sn);
-  if (!row || row.user_id !== userId) throw new IotBindError('not_found', '未绑定该设备或绑定关系异常');
+  // BR #4: a historical CIS binding may still share the vendor mirror's SN.
+  if (!row || row.user_id !== userId || row.product_key === 'br_mattress' || row.registered_product === 'br_mattress') {
+    throw new IotBindError('not_found', '未绑定该设备或绑定关系异常');
+  }
   return row;
 }
 

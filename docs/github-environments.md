@@ -84,8 +84,16 @@ chmod +x scripts/ci/upload-github-secrets.sh
 | `WECHAT_APP_ID` / `WECHAT_APP_SECRET` | 按需 | 按需 |
 | `TENCENT_SMS_*` | 按需 | 按需 |
 | `RADAR_PUSH_SECRET` | 可选 | 可选 |
+| `RADAR_VENDOR_DEVICE_UTC_OFFSETS` | 可选，仅含 UAT 设备 | 可选，仅含生产设备 |
 
 未填写的可选 Secret 可留空，脚本会跳过空行。
+
+### 雷达和薄垫的单机时区
+
+在各自的 GitHub Environment 下用 **Secret** 保存 `RADAR_VENDOR_DEVICE_UTC_OFFSETS`。值为单行，格式为 `<设备甲摘要>=+08:00,<设备乙摘要>=-03:30`。设备摘要仍能关联实物，请勿放进公开变量、代码、工单或日志。厂家确认设备及其固定偏移后，按[单台设备配置](vendor-cloud-ingest.md#无时区报文的单台设备配置)生成摘要。全局偏移 `RADAR_VENDOR_UTC_OFFSET` 仍由 Environment Variable 提供。
+
+- UAT 每次部署都会重新生成并替换服务端配置，未设置该 Secret 时会清空单机偏移。
+- 生产流水线仅在服务器 `.env` 缺失或为空时渲染初始配置。已有配置的生产实例需要另行安全更新对应项并重启 API，单独修改 Secret 后重跑流水线不会覆盖原值。
 
 ---
 
@@ -135,4 +143,4 @@ Environment → **Add secret** → Name 填 `DATABASE_URL`，Value 粘贴连接�
 不能，否则 UAT 签发的 token 可能在生产可用。
 
 **Q: 改环境变量后要做什么？**  
-更新 GitHub Environment Secret → 重新 Run workflow 或 push 触发部署。
+UAT 更新 GitHub Environment Secret 后重新运行流水线。生产实例已有 `.env` 时，请同步更新服务器配置，并在重启后验证变更。

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { query, type SqlQuery } from '../db/client.js';
 import { config } from '../config.js';
 
@@ -50,8 +51,8 @@ export function normalizeRadarMac(mac: string): string {
 export async function findRadarBinding(userId: string, mac: string, side = 1, q: SqlQuery = query) {
   const id = normalizeRadarMac(mac);
   if (!/^[0-9A-F]{12}$/.test(id) || (side !== 1 && side !== 2)) return null;
-  const { rows } = await q<{ mac: string; radar_number: number; bound_at: Date }>(
-    `SELECT mac, radar_number, bound_at FROM radar_device_bindings
+  const { rows } = await q<{ mac: string; radar_number: number; bound_at: Date; br_grant_id: string | null }>(
+    `SELECT mac, radar_number, bound_at, br_grant_id FROM radar_authorized_bindings
      WHERE user_id = $1 AND mac = $2 AND radar_number = $3`,
     [userId, id, side],
   );
@@ -97,6 +98,16 @@ export interface RadarReportInput {
   raw?: Record<string, unknown>;
 }
 
+/** #5/#6 This is only a fallback for unzoned timestamps. It confers no device identity or access. */
+export function radarVendorUtcOffsetFor(mac: string): string {
+  const offsets = config.radarVendorDeviceUtcOffsets;
+  if (!offsets.size) return config.radarVendorUtcOffset;
+  const normalized = normalizeRadarMac(mac);
+  if (!/^[0-9A-F]{12}$/.test(normalized)) return config.radarVendorUtcOffset;
+  const digest = createHash('sha256').update(normalized, 'utf8').digest('hex');
+  return offsets.get(digest) ?? config.radarVendorUtcOffset;
+}
+
 export function parseRadarTimestamp(value?: string, legacyOffset = config.radarVendorUtcOffset, now = Date.now()): Date | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?(Z|[+-]\d{2}:?\d{2})?$/.exec(value?.trim() ?? '');
   if (!match) return null;
@@ -112,14 +123,14 @@ export function parseRadarTimestamp(value?: string, legacyOffset = config.radarV
 }
 
 /** The acceptance CTE is shared by latest, aggregates, and the caller's mirror work (constraints #1, #3, #5). */
-export async function ingestRadarRealtime<T extends RadarRealtimeInput>(items: T[]): Promise<T[]> {
+export async function ingestRadarRealtime<T extends RadarRealtimeInput>(items: T[], receivedAt = new Date()): Promise<T[]> {
   const accepted: T[] = [];
   for (const item of items) {
     const mac = normalizeRadarMac(item.mac);
     if (!/^[0-9A-F]{12}$/.test(mac)) continue;
     const side = item.radarNumber ?? 1;
     if (side !== 1 && side !== 2) continue;
-    const sourceAt = parseRadarTimestamp(item.timeStamp);
+    const sourceAt = parseRadarTimestamp(item.timeStamp, radarVendorUtcOffsetFor(mac));
 
     const bucket = sourceAt && new Date(Math.floor(sourceAt.getTime() / RADAR_SERIES_BUCKET_MS) * RADAR_SERIES_BUCKET_MS);
     const bed = radarBedState(item.isbed);
@@ -135,10 +146,23 @@ export async function ingestRadarRealtime<T extends RadarRealtimeInput>(items: T
          ON CONFLICT DO NOTHING RETURNING 1
        ), fresh AS (
          SELECT 1 FROM claimed UNION ALL SELECT 1 WHERE $9 IS NULL
+       ), br_replay AS (
+         -- BR #4: a retry can commit before the original request finishes.
+         -- Move receipt times back only. Never recount or republish a duplicate.
+         SELECT LEAST($20::timestamptz,statement_timestamp()) AS received_at
+         WHERE NOT EXISTS (SELECT 1 FROM fresh)
+           AND (EXISTS (SELECT 1 FROM radar_authorized_bindings WHERE mac=$1 AND radar_number=$2 AND is_br)
+             OR EXISTS (SELECT 1 FROM radar_br_activations WHERE mac=$1 AND radar_number=$2 AND code_digest IS NOT NULL))
+       ), replay_latest AS (
+         UPDATE radar_realtime_latest r SET updated_at = b.received_at FROM br_replay b
+         WHERE r.mac=$1 AND r.radar_number=$2 AND r.time_stamp=$9 AND r.updated_at > b.received_at
+       ), replay_series AS (
+         UPDATE radar_realtime_series r SET first_received_at = b.received_at FROM br_replay b
+         WHERE r.mac=$1 AND r.radar_number=$2 AND r.bucket_at=$11 AND r.first_received_at > b.received_at
        ), latest AS (
         INSERT INTO radar_realtime_latest (
         mac, radar_number, heart_rate, respiratory_rate, isbed, signal, alarm_type, online, time_stamp, raw_json, updated_at
-      ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW() FROM fresh
+      ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,LEAST($20::timestamptz,statement_timestamp()) FROM fresh
       ON CONFLICT (mac, radar_number) DO UPDATE SET
         heart_rate = EXCLUDED.heart_rate,
         respiratory_rate = EXCLUDED.respiratory_rate,
@@ -148,16 +172,19 @@ export async function ingestRadarRealtime<T extends RadarRealtimeInput>(items: T
         online = EXCLUDED.online,
         time_stamp = EXCLUDED.time_stamp,
         raw_json = EXCLUDED.raw_json,
-        updated_at = NOW()
+        updated_at = EXCLUDED.updated_at
       WHERE EXCLUDED.time_stamp IS NOT NULL
         AND (radar_realtime_latest.time_stamp IS NULL OR EXCLUDED.time_stamp > radar_realtime_latest.time_stamp)
        ), series AS (
         INSERT INTO radar_realtime_series (
           mac, radar_number, bucket_at, samples, in_bed_samples, unknown_samples,
-          hr_n, hr_sum, hr_sq, rr_n, rr_sum, rr_sq
-        ) SELECT $1, $2, $11::timestamptz, 1, $12, $13, $14, $15, $16, $17, $18, $19
+          hr_n, hr_sum, hr_sq, rr_n, rr_sum, rr_sq, first_received_at
+        ) SELECT $1, $2, $11::timestamptz, 1, $12, $13, $14, $15, $16, $17, $18, $19,
+                 LEAST($20::timestamptz,statement_timestamp())
           FROM fresh WHERE $11 IS NOT NULL
         ON CONFLICT (mac, radar_number, bucket_at) DO UPDATE SET
+          first_received_at = CASE WHEN radar_realtime_series.first_received_at IS NULL THEN NULL
+            ELSE LEAST(radar_realtime_series.first_received_at, EXCLUDED.first_received_at) END,
           samples = radar_realtime_series.samples + 1,
           in_bed_samples = radar_realtime_series.in_bed_samples + EXCLUDED.in_bed_samples,
           unknown_samples = radar_realtime_series.unknown_samples + EXCLUDED.unknown_samples,
@@ -183,7 +210,7 @@ export async function ingestRadarRealtime<T extends RadarRealtimeInput>(items: T
         bucket,
         bed === 'in' ? 1 : 0, bed === 'unknown' ? 1 : 0,
         hr == null ? 0 : 1, hr ?? 0, hr == null ? 0 : hr * hr,
-        rr == null ? 0 : 1, rr ?? 0, rr == null ? 0 : rr * rr,
+        rr == null ? 0 : 1, rr ?? 0, rr == null ? 0 : rr * rr, receivedAt,
       ],
     );
     if (rows[0]?.accepted) accepted.push(item);
@@ -222,7 +249,9 @@ function meanStd(n: number, sum: number, sq: number): { mean: number | null; std
   return { mean, std: n > 1 ? Math.sqrt(variance) : null };
 }
 
-export async function listRealtimeSeries(mac: string, fromMs: number, toMs: number, radarNumber?: number, q: SqlQuery = query): Promise<RadarSeriesEpoch[]> {
+export async function listRealtimeSeries(
+  mac: string, fromMs: number, toMs: number, radarNumber?: number, q: SqlQuery = query, receivedSince?: Date,
+): Promise<RadarSeriesEpoch[]> {
   const { rows } = await q<{
     bucket_at: Date | string;
     samples: number;
@@ -234,8 +263,9 @@ export async function listRealtimeSeries(mac: string, fromMs: number, toMs: numb
     `SELECT bucket_at, samples, in_bed_samples, unknown_samples, hr_n, hr_sum, hr_sq, rr_n, rr_sum, rr_sq
      FROM radar_realtime_series
      WHERE mac = $1 AND ($4::int IS NULL OR radar_number = $4) AND bucket_at >= $2 AND bucket_at < $3
+       AND ($5::timestamptz IS NULL OR first_received_at >= $5)
      ORDER BY bucket_at ASC`,
-    [normalizeRadarMac(mac), new Date(fromMs), new Date(toMs), radarNumber ?? null],
+    [normalizeRadarMac(mac), new Date(fromMs), new Date(toMs), radarNumber ?? null, receivedSince ?? null],
   );
   return rows.map((r) => {
     const samples = Number(r.samples);
@@ -269,29 +299,44 @@ export async function purgeExpiredRadarSeries(): Promise<number> {
   return res.rowCount ?? 0;
 }
 
-export async function ingestRadarReports<T extends RadarReportInput>(items: T[]): Promise<T[]> {
+export async function ingestRadarReports<T extends RadarReportInput>(items: T[], receivedAt = new Date()): Promise<T[]> {
   const accepted: T[] = [];
   for (const item of items) {
     const mac = normalizeRadarMac(item.mac);
     const side = item.radar_number ?? 1;
     if (!/^[0-9A-F]{12}$/.test(mac) || (side !== 1 && side !== 2) || !item.sleep_id) continue;
+    const offset = radarVendorUtcOffsetFor(mac);
 
     // A previously accepted version can arrive after a correction. Skip that replay during the retry window (constraint #5).
+    // BR #4: use HTTP receipt time for a BR side, including a redemption still
+    // in flight. Plain radar reports keep their database insertion timestamp.
+    // A delayed duplicate may move first receipt earlier without replacing a
+    // correction or counting the duplicate as another MQTT publication.
     const result = await query(
-      `WITH claimed AS (
+      `WITH br_receipt AS (
+        SELECT LEAST($18::timestamptz,statement_timestamp()) AS received_at
+        WHERE EXISTS (SELECT 1 FROM radar_authorized_bindings WHERE mac=$2 AND radar_number=$17 AND is_br)
+           OR EXISTS (SELECT 1 FROM radar_br_activations WHERE mac=$2 AND radar_number=$17 AND code_digest IS NOT NULL)
+      ), claimed AS (
         INSERT INTO radar_report_dedupe (mac, radar_number, sleep_id, fingerprint)
         SELECT $2, $17, $1, md5(jsonb_build_array($3::int,$4::int,$5::int,$6::int,$7::int,$8::int,$9::int,
           extract(epoch FROM $10::timestamptz), extract(epoch FROM $11::timestamptz),
           $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb,
           $16::jsonb - ARRAY['mac','sn','radar_number','sleep_id','sdate','edate']::text[])::text)
         ON CONFLICT DO NOTHING RETURNING 1
+      ), replay AS (
+        UPDATE radar_sleep_reports r SET created_at = b.received_at FROM br_receipt b
+        WHERE r.mac=$2 AND r.radar_number=$17 AND r.sleep_id=$1 AND r.created_at > b.received_at
+          AND NOT EXISTS (SELECT 1 FROM claimed)
       )
       INSERT INTO radar_sleep_reports (
         sleep_id, mac, inbed_time, outbed_time, deep_sleeptime, light_sleeptime, rem_time, wake_time,
         sleep_score, sdate, edate, assess_json, heartlist_json, resplist_json, datelist_json, raw_json,
-        radar_number
-      ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17 FROM claimed
+        radar_number, created_at
+      ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
+               COALESCE((SELECT received_at FROM br_receipt), NOW()) FROM claimed
       ON CONFLICT (mac, radar_number, sleep_id) DO UPDATE SET
+        created_at = LEAST(radar_sleep_reports.created_at, EXCLUDED.created_at),
         inbed_time = EXCLUDED.inbed_time,
         outbed_time = EXCLUDED.outbed_time,
         deep_sleeptime = EXCLUDED.deep_sleeptime,
@@ -306,7 +351,8 @@ export async function ingestRadarReports<T extends RadarReportInput>(items: T[])
         resplist_json = EXCLUDED.resplist_json,
         datelist_json = EXCLUDED.datelist_json,
         raw_json = EXCLUDED.raw_json
-      WHERE (radar_sleep_reports.inbed_time, radar_sleep_reports.outbed_time,
+      WHERE EXCLUDED.created_at < radar_sleep_reports.created_at
+         OR (radar_sleep_reports.inbed_time, radar_sleep_reports.outbed_time,
         radar_sleep_reports.deep_sleeptime, radar_sleep_reports.light_sleeptime, radar_sleep_reports.rem_time,
         radar_sleep_reports.wake_time, radar_sleep_reports.sleep_score, radar_sleep_reports.sdate, radar_sleep_reports.edate,
         radar_sleep_reports.assess_json, radar_sleep_reports.heartlist_json, radar_sleep_reports.resplist_json,
@@ -324,14 +370,15 @@ export async function ingestRadarReports<T extends RadarReportInput>(items: T[])
         item.rem_time ?? null,
         item.wake_time ?? null,
         item.sleep_score ?? null,
-        parseRadarTimestamp(item.sdate),
-        parseRadarTimestamp(item.edate),
+        parseRadarTimestamp(item.sdate, offset),
+        parseRadarTimestamp(item.edate, offset),
         JSON.stringify(item.assess_result ?? null),
         JSON.stringify(item.heartlist ?? null),
         JSON.stringify(item.resplist ?? null),
         JSON.stringify(item.datelist ?? null),
         JSON.stringify(item.raw ?? {}),
         side,
+        receivedAt,
       ],
     );
     if (result.rowCount) accepted.push(item);
@@ -509,15 +556,16 @@ export async function listSleepReports(mac: string, days = 7, radarNumber?: numb
 }
 
 export async function listOwnedRadarDevices(userId: string) {
-  const { rows } = await query<{ mac: string; radar_number: number; online: number | null; time_stamp: Date | null }>(
-    `SELECT b.mac, b.radar_number, r.online, r.time_stamp FROM radar_device_bindings b
+  const { rows } = await query<{ mac: string; radar_number: number; is_br: boolean; online: number | null; time_stamp: Date | null }>(
+    `SELECT b.mac, b.radar_number, b.is_br, r.online, r.time_stamp FROM radar_authorized_bindings b
      LEFT JOIN radar_realtime_latest r ON r.mac = b.mac AND r.radar_number = b.radar_number
        AND r.updated_at >= b.bound_at AND r.time_stamp >= b.bound_at
      WHERE b.user_id = $1 ORDER BY b.mac, b.radar_number`,
     [userId],
   );
   return rows.map((r) => ({
-    mac: r.mac, radarNumber: r.radar_number, alias: `生物雷达 ${r.mac.slice(-4)}`,
+    mac: r.mac, radarNumber: r.radar_number, adapterId: r.is_br ? 'br-mattress' : 'radar-bio',
+    alias: `${r.is_br ? '小眠智能床垫-薄' : '生物雷达'} ${r.mac.slice(-4)}`,
     online: (r.online === 1 || r.online === 2) && r.time_stamp != null &&
       Date.now() - r.time_stamp.getTime() >= 0 && Date.now() - r.time_stamp.getTime() < 180_000,
   }));

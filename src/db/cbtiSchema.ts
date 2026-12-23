@@ -166,6 +166,9 @@ export const CBTI_MIGRATION_STATEMENTS = [
     PRIMARY KEY (mac, radar_number, bucket_at)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_radar_series_bucket ON radar_realtime_series (bucket_at)`,
+  // BR #4: old aggregate rows have no provable first receipt. Never backfill
+  // them with migration time, which would reattribute samples on transfer.
+  `ALTER TABLE radar_realtime_series ADD COLUMN IF NOT EXISTS first_received_at TIMESTAMPTZ`,
 
   `ALTER TABLE cbti_plans ADD COLUMN IF NOT EXISTS night_profile_json JSONB NOT NULL DEFAULT '{}'`,
   `ALTER TABLE cbti_plans ADD COLUMN IF NOT EXISTS cycle_id INT NOT NULL DEFAULT 1`,

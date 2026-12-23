@@ -1,5 +1,7 @@
 import { config } from '../config.js';
-import { normalizeRadarMac, parseRadarTimestamp, resolveRadarVendorIdentity, type RadarVendorType } from './radar.js';
+import {
+  normalizeRadarMac, parseRadarTimestamp, radarVendorUtcOffsetFor, resolveRadarVendorIdentity, type RadarVendorType,
+} from './radar.js';
 
 export const BR_MATTRESS_PRODUCT_KEY = 'br_mattress';
 export const BR_MATTRESS_PRODUCT_NAME = '小眠智能床垫-薄';
@@ -103,12 +105,16 @@ export async function forwardRadarUploads(
     const side = record.radarNumber ?? record.radar_number ?? 1;
     const sn = record.iotSn ?? radarDeviceSn(payload, record.mac);
     if (!sn || (side !== 1 && side !== 2)) continue;
-    const sourceAt = parseRadarTimestamp(kind === 'realtime' ? record.timeStamp : record.edate)?.toISOString();
+    // #5/#6 Match storage by Wi-Fi MAC, even when the monitoring serial differs.
+    const sourceAt = parseRadarTimestamp(
+      kind === 'realtime' ? record.timeStamp : record.edate, radarVendorUtcOffsetFor(record.mac),
+    )?.toISOString();
     try {
       await send({ sn, topic: radarMqttTopic(kind, sn, side), payload, ...(sourceAt ? { sourceAt } : {}) });
       forwarded += 1;
-    } catch (err) {
-      console.warn('[radar] mqtt forward failed', sn, err instanceof Error ? err.message : err);
+    } catch {
+      // BR #4: upstream errors may contain vendor credentials or a raw serial.
+      console.warn('[radar] mqtt forward failed', kind);
     }
   }
   return forwarded;

@@ -2,18 +2,22 @@
  * 生物雷达 / BR 系列床垫：厂商推送鉴权、双雷达分侧存取、旧表主键升级。
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'sleep-api-radar-'));
+const fixtureMac = (id: number) => Buffer.from([2, 0, 0, 0, 171, id]).toString('hex').toUpperCase();
+const digestOf = (id: number) => createHash('sha256').update(fixtureMac(id), 'utf8').digest('hex');
 process.env.USE_PGLITE = '1';
 process.env.PGLITE_DATA_DIR = dataDir;
 process.env.RADAR_PUSH_SECRET = 'push-secret-1';
 process.env.RADAR_VENDOR_RADAR_PUSH_SECRET = 'push-radar-only';
 process.env.RADAR_VENDOR_THIN_MATTRESS_PUSH_SECRET = 'push-thin-only';
 process.env.RADAR_VENDOR_UTC_OFFSET = '+08:00';
+process.env.RADAR_VENDOR_DEVICE_UTC_OFFSETS = `${digestOf(1)}=+05:30`;
 
 let closeDb: typeof import('../src/db/client.js').closeDb;
 let query: typeof import('../src/db/client.js').query;
@@ -94,6 +98,25 @@ describe('radar push token', () => {
 });
 
 describe('radar storage', { concurrency: false }, () => {
+  test('device defaults ignore invalid entries and exclude all occurrences of a repeated digest', async () => {
+    const { parseRadarDeviceUtcOffsets } = await import('../src/config.js');
+    assert.equal(parseRadarDeviceUtcOffsets().size, 0);
+    const a = digestOf(1);
+    const b = digestOf(2);
+    for (const bad of ['', '+08', 'Z', '+0800', '+14:01', '-15:00', '+08:60', '+08:00=extra']) {
+      assert.equal(parseRadarDeviceUtcOffsets(`${a}=${bad}`).size, 0);
+    }
+    for (const bad of [a.toUpperCase(), a.slice(1), fixtureMac(1)]) {
+      assert.equal(parseRadarDeviceUtcOffsets(`${bad}=+08:00`).size, 0);
+    }
+    for (const pair of ['+08:00,+08:00', '+08:00,-07:00', '+08:00,bad', 'bad,+08:00', 'bad,bad,+08:00']) {
+      const entries = pair.split(',').map(offset => `${a}=${offset}`);
+      assert.deepEqual([...parseRadarDeviceUtcOffsets([`${b}=-14:00`, ...entries].join(','))], [[b, '-14:00']]);
+    }
+    assert.equal(radar.radarVendorUtcOffsetFor(fixtureMac(1)), '+05:30');
+    assert.equal(radar.radarVendorUtcOffsetFor(fixtureMac(2)), '+08:00');
+  });
+
   test('source timestamps require an explicit offset or a verified vendor default', () => {
     const now = Date.parse('2026-11-16T00:00:00Z');
     const parse = (value: string, defaultOffset = '') => radar.parseRadarTimestamp(value, defaultOffset, now)?.toISOString() ?? null;
@@ -201,6 +224,56 @@ describe('radar storage', { concurrency: false }, () => {
 });
 
 describe('radar push routes', { concurrency: false }, () => {
+  test('only the verified MAC gets a fallback across realtime, report and MQTT on the shared route', async () => {
+    const { Hono } = await import('hono');
+    const { config } = await import('../src/config.js');
+    const { setRadarMqttPublisher } = await import('../src/services/radarMqtt.js');
+    const app = new Hono().route('/api/radar', routes.radarRoutes);
+    const trusted = fixtureMac(1);
+    const unknown = fixtureMac(2);
+    const decorated = trusted.toLowerCase().match(/../g)!.join(':');
+    const sent: Array<string | undefined> = [];
+    const send = async (path: string, items: unknown[]) => {
+      const res = await app.request('/api/radar/' + path, {
+        method: 'POST', body: JSON.stringify(items),
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.radarPushSecret },
+      });
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).stored, items.length);
+    };
+    const previous = config.radarVendorUtcOffset;
+    config.radarVendorUtcOffset = '';
+    setRadarMqttPublisher(async ({ sourceAt }) => { sent.push(sourceAt); });
+    try {
+      // #5/#6 Mixed batches use the Wi-Fi MAC for timestamps, never the SN or product type.
+      const timeStamp = '2025-01-02 05:30:01';
+      const sdate = '2025-01-01 23:30:00';
+      const edate = '2025-01-02 07:00:00';
+      const bound = new Date('2025-01-01T16:00:00Z');
+      await send('datapost', [{ mac: decorated, sn: 'TESTONLY01', timeStamp }, { mac: unknown, timeStamp }]);
+      await send('reportpost', [trusted, unknown].map(mac => ({ mac, sleep_id: 'mixed', sdate, edate })));
+      assert.equal((await radar.getLatestRealtime(trusted, 1, bound))?.timeStamp, '2025-01-02T00:00:01.000Z');
+      assert.equal(await radar.getLatestRealtime(unknown, 1, bound), null);
+      const report = await radar.getSleepReport(trusted, undefined, 1, bound);
+      assert.equal(report?.sdate, '2025-01-01T18:00:00.000Z');
+      assert.equal(report?.edate, '2025-01-02T01:30:00.000Z');
+      assert.equal(await radar.getSleepReport(unknown, undefined, 1, bound), null);
+      const series = await query(`SELECT mac, bucket_at FROM radar_realtime_series WHERE mac IN ($1, $2)`, [trusted, unknown]);
+      assert.deepEqual(series.rows, [{ mac: trusted, bucket_at: new Date('2025-01-02T00:00:00Z') }]);
+      assert.deepEqual(sent, ['2025-01-02T00:00:01.000Z', undefined, '2025-01-02T01:30:00.000Z', undefined]);
+      const identity = await query('SELECT device_type FROM radar_vendor_identity WHERE mac = $1', [trusted]);
+      assert.equal(identity.rows[0]?.device_type, 'unknown');
+      await send('datapost', [{ mac: trusted, timeStamp: '2025-01-02T04:00:00+01:00' }, { mac: trusted }]);
+      await send('reportpost', [{ mac: trusted, sleep_id: 'zoned', sdate, edate: '2025-01-02T04:00:00Z' }]);
+      assert.deepEqual(sent.slice(4), ['2025-01-02T03:00:00.000Z', undefined, '2025-01-02T04:00:00.000Z']);
+      assert.equal((await radar.getLatestRealtime(trusted, 1, bound))?.timeStamp, sent[4]);
+      assert.equal((await radar.getSleepReport(trusted, undefined, 1, bound))?.edate, sent[6]);
+    } finally {
+      config.radarVendorUtcOffset = previous;
+      setRadarMqttPublisher(null);
+    }
+  });
+
   test('only dedicated credentials identify products and accepted telemetry mirrors side and source time once', async () => {
     const { Hono } = await import('hono');
     const { setRadarMqttPublisher } = await import('../src/services/radarMqtt.js');

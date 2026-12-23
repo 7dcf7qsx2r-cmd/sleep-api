@@ -30,10 +30,25 @@ function isAllowedOrigin(origin: string): boolean {
   return false;
 }
 
+// BR #4: only log an allowlisted route label. The raw path itself can
+// contain a callback token, even without a query string or on malformed URLs.
+function radarLogLabel(path: string): string | null {
+  if (!/^\/(?:api|admin)\/radar(?:\/|$)/.test(path)) return null;
+  return path.match(/^\/(?:api|admin)\/radar\/(?:bind(?:\/(?:start|confirm|status|issue|revoke))?|latest|reports?|my-devices|(?:vendor\/(?:radar|thin-mattress)\/)?(?:datapost|reportpost))(?=\/|$)/)?.[0]
+    ?? '/radar';
+}
+
 export function createApp() {
   const app = new Hono();
 
-  app.use('*', logger());
+  const standardLog = logger();
+  app.use('*', async (c, next) => {
+    const label = radarLogLabel(c.req.path);
+    if (!label) return standardLog(c, next);
+    const started = Date.now();
+    await next();
+    console.log(`--> ${c.req.method} ${label} ${c.res.status} ${Date.now() - started}ms`);
+  });
   app.use('/uploads/*', serveStatic({ root: './' }));
   app.use(
     '*',
@@ -68,7 +83,8 @@ export function createApp() {
   app.notFound((c) => c.json({ error: 'not_found' }, 404));
   app.onError((err, c) => {
     const db = err as { code?: string; detail?: string; constraint?: string; table?: string; column?: string };
-    console.error('[sleep-api] unhandled', {
+    const label = radarLogLabel(c.req.path);
+    console.error('[sleep-api] unhandled', label ? { method: c.req.method, path: label } : {
       name: err.name,
       message: err.message,
       code: db.code,

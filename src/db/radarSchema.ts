@@ -87,6 +87,24 @@ export const RADAR_MIGRATION_STATEMENTS = [
     device_type TEXT NOT NULL DEFAULT 'unknown' CHECK (device_type IN ('unknown', 'radar', 'thin_mattress')),
     classified_at TIMESTAMPTZ
   )`,
+  // BR #4/#5: keep existing trusted radar grants unchanged. A later authenticated
+  // classification as radar must disallow a BR grant made before the first packet.
+  `ALTER TABLE radar_device_bindings ADD COLUMN IF NOT EXISTS br_grant_id UUID`,
+  `CREATE OR REPLACE VIEW radar_authorized_bindings AS
+     SELECT b.mac,b.radar_number,b.user_id,b.bound_at,
+            (b.br_grant_id IS NOT NULL OR COALESCE(v.device_type = 'thin_mattress',false)) AS is_br,
+            b.br_grant_id
+     FROM radar_device_bindings b LEFT JOIN radar_vendor_identity v ON v.mac=b.mac
+     WHERE b.br_grant_id IS NULL OR v.device_type IS DISTINCT FROM 'radar'`,
+  `CREATE TABLE IF NOT EXISTS radar_br_activations (
+    mac TEXT NOT NULL CHECK (mac ~ '^[0-9A-F]{12}$'),
+    radar_number INT NOT NULL CHECK (radar_number IN (1, 2)),
+    revision UUID NOT NULL DEFAULT gen_random_uuid(),
+    code_digest TEXT,
+    expires_at TIMESTAMPTZ,
+    CHECK ((code_digest IS NULL) = (expires_at IS NULL)),
+    PRIMARY KEY (mac, radar_number)
+  )`,
   `CREATE TABLE IF NOT EXISTS radar_realtime_dedupe (
     mac TEXT NOT NULL,
     radar_number INT NOT NULL CHECK (radar_number IN (1, 2)),

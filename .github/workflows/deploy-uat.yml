@@ -47,6 +47,7 @@ jobs:
           RADAR_VENDOR_RADAR_PUSH_SECRET: ${{ secrets.RADAR_VENDOR_RADAR_PUSH_SECRET }}
           RADAR_VENDOR_THIN_MATTRESS_PUSH_SECRET: ${{ secrets.RADAR_VENDOR_THIN_MATTRESS_PUSH_SECRET }}
           RADAR_VENDOR_UTC_OFFSET: ${{ vars.RADAR_VENDOR_UTC_OFFSET }}
+          RADAR_VENDOR_DEVICE_UTC_OFFSETS: ${{ secrets.RADAR_VENDOR_DEVICE_UTC_OFFSETS }}
           IOT_REPORTING_MANAGED_SNS: ${{ vars.IOT_REPORTING_MANAGED_SNS }}
           IOT_RAW_RETENTION_DAYS: ${{ vars.IOT_RAW_RETENTION_DAYS }}
           WECHAT_APP_ID: ${{ secrets.WECHAT_APP_ID }}
@@ -67,6 +68,7 @@ jobs:
           ALIPAY_PUBLIC_KEY: ${{ secrets.ALIPAY_PUBLIC_KEY }}
           ALIPAY_NOTIFY_URL: ${{ secrets.ALIPAY_NOTIFY_URL }}
         run: |
+          umask 077
           chmod +x scripts/ci/render-dotenv.sh
           ./scripts/ci/render-dotenv.sh > .env.deploy
 
@@ -77,6 +79,7 @@ jobs:
             --exclude node_modules \
             --exclude data \
             --exclude .env \
+            --exclude '.env.deploy*' \
             --exclude dist \
             --exclude .git \
             --exclude uploads \

@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { brAdminRoutes } from '../brBinding.js';
 import { adminAuthRoutes } from './auth.js';
 import { adminUserRoutes } from './users.js';
 import { adminSettingsRoutes } from './settings.js';
@@ -17,6 +18,7 @@ import { adminTtsProviderRoutes } from './ttsProvider.js';
 import { adminAsrProviderRoutes, adminTtsStreamingRoutes } from './streamingVoice.js';
 
 export const adminRoutes = new Hono();
+adminRoutes.route('/radar/bind', brAdminRoutes);
 
 adminRoutes.get('/health', (c) => c.json({ ok: true, app: 'sleep-admin-api' }));
 

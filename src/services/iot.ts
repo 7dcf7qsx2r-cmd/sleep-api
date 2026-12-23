@@ -119,6 +119,13 @@ export async function bindIotDevice(input: {
       `SELECT user_id, product_key, model, bound_at FROM iot_device_bindings WHERE sn = $1 ORDER BY bound_at DESC`,
       [sn],
     );
+    // BR #4: MQTT mirrors are for operators. A regular CIS serial-number
+    // registration must never confer access to either side of a BR mattress.
+    if (input.productKey?.trim().toLowerCase() === 'br_mattress'
+      || registered.rows.some((r) => r.product_key === 'br_mattress')
+      || existing.rows.some((r) => r.product_key === 'br_mattress')) {
+      throw new IotBindError('invalid_model', '请从对应的厂家云设备入口完成归属验证');
+    }
     const owner = existing.rows[0]?.user_id;
     if (owner && existing.rows.some((row) => row.user_id !== input.userId)) {
       throw new IotBindError('already_bound', '该设备已绑定其他账号');
@@ -242,7 +249,7 @@ export async function listBoundIotDevices(userId: string): Promise<IotBinding[]>
        ORDER BY received_at DESC
        LIMIT 1
      ) p ON true
-     WHERE b.user_id = $1
+     WHERE b.user_id = $1 AND b.product_key <> 'br_mattress'
      ORDER BY b.bound_at DESC`,
     [userId],
   );
@@ -263,7 +270,7 @@ export async function listBoundIotDevices(userId: string): Promise<IotBinding[]>
 
 export async function requireOwnedIotBinding(userId: string, sn: string, q: typeof query = query) {
   const { rows } = await q<{ user_id: string; bound_at: Date }>(
-    `SELECT user_id, bound_at FROM iot_device_bindings WHERE sn = $1`,
+    `SELECT user_id, bound_at FROM iot_device_bindings WHERE sn = $1 AND product_key <> 'br_mattress'`,
     [sn],
   );
   if (!rows[0] || rows.some((row) => row.user_id !== userId)) {
@@ -300,7 +307,7 @@ async function getLatestParamRaw(
   const { rows } = await query<{ raw_json: unknown; received_at: Date }>(
     `SELECT raw_json, received_at
      FROM iot_messages
-     WHERE sn = $1 AND received_at >= $2 AND (${sqlFilter})
+     WHERE sn = $1 AND product_key <> 'br_mattress' AND received_at >= $2 AND (${sqlFilter})
      ORDER BY received_at DESC
      LIMIT 1`,
     [sn, boundAt],
@@ -370,7 +377,7 @@ async function getLatestRealtimeRow(sn: string, boundAt: Date): Promise<{
      FROM (
        SELECT product_key, sn, topic, raw_json, received_at
        FROM iot_messages
-       WHERE sn = $1 AND received_at >= $2 AND ${REALTIME_TOPIC_FILTER}
+       WHERE sn = $1 AND product_key <> 'br_mattress' AND received_at >= $2 AND ${REALTIME_TOPIC_FILTER}
        ORDER BY received_at DESC
        LIMIT ${REALTIME_LOOKBACK}
      ) recent
@@ -431,7 +438,7 @@ export async function listOwnedIotMessages(
   }>(
     `SELECT product_key, sn, topic, raw_json, received_at
      FROM iot_messages
-     WHERE sn = $1 AND received_at >= $3
+     WHERE sn = $1 AND product_key <> 'br_mattress' AND received_at >= $3
      ORDER BY received_at DESC
      LIMIT $2`,
     [id, clamped, boundAt],
@@ -481,7 +488,7 @@ async function invokeOwnedCommand(q: SqlQuery, input: OwnedIotCommand, sn: strin
   }
   const { rows } = await q<{ product_key: string; model: string | null }>(
     `SELECT product_key, model FROM iot_device_bindings
-     WHERE sn = $1 AND user_id = $2
+     WHERE sn = $1 AND user_id = $2 AND product_key <> 'br_mattress'
      ORDER BY CASE WHEN product_key IN ('cis_ib', 'cis_iswb', 'cis_ip') THEN 0 ELSE 1 END
      LIMIT 1`,
     [sn, input.userId],

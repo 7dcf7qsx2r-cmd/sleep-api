@@ -16,8 +16,10 @@ import {
   type RadarVendorType,
 } from '../services/radar.js';
 import { forwardRadarUploads, identifyRadarUploads } from '../services/radarMqtt.js';
+import { brUserRoutes } from './brBinding.js';
 
 export const radarRoutes = new Hono<{ Variables: AuthVariables }>();
+radarRoutes.route('/bind', brUserRoutes);
 
 function safeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a);
@@ -51,11 +53,19 @@ async function requireRadarPushAuth(c: Context, next: Next) {
 type RadarContext = Context<{ Variables: AuthVariables }>;
 
 function bindingForRequest(c: RadarContext) {
+  c.header('Cache-Control', 'no-store');
   const auth = c.get('auth');
   const radar = c.req.query('radar') ?? '1';
   const mac = c.req.query('mac') ?? '';
   if (auth.type !== 'user' || !/^[12]$/.test(radar)) return null;
   return findRadarBinding(auth.sub, mac, Number(radar));
+}
+
+// BR #4: an operator or owner may revoke and reassign the side while the
+// report query is running. Only return a result from the original grant.
+async function sameGrant(c: RadarContext, previous: Date): Promise<boolean> {
+  const current = await bindingForRequest(c);
+  return current?.bound_at.getTime() === previous.getTime();
 }
 
 function callbackSide(value: unknown): 1 | 2 | null {
@@ -110,6 +120,8 @@ function mapReportItem(raw: Record<string, unknown>): RadarReportInput | null {
 
 /** 厂商推送实时数据 */
 async function handleDatapost(c: Context, deviceType: RadarVendorType = 'unknown') {
+  // BR #4: stamp the request before parsing or awaiting identity resolution.
+  const receivedAt = new Date();
   const body = await c.req.json().catch(() => null);
   if (!Array.isArray(body)) {
     return c.json({ ret: 1, msg: 'payload must be array' }, 400);
@@ -120,7 +132,7 @@ async function handleDatapost(c: Context, deviceType: RadarVendorType = 'unknown
     .map(mapRealtimeItem)
     .filter((x): x is RadarRealtimeInput => x !== null);
 
-  const accepted = await ingestRadarRealtime(await identifyRadarUploads(items, deviceType));
+  const accepted = await ingestRadarRealtime(await identifyRadarUploads(items, deviceType), receivedAt);
   const mqtt = await forwardRadarUploads('realtime', accepted);
   console.log(`[radar] datapost stored=${accepted.length} mqtt=${mqtt}`);
   return c.json({ ret: 0, msg: 'ok', stored: accepted.length });
@@ -128,6 +140,8 @@ async function handleDatapost(c: Context, deviceType: RadarVendorType = 'unknown
 
 /** 厂商推送睡眠报告 */
 async function handleReportpost(c: Context, deviceType: RadarVendorType = 'unknown') {
+  // BR #4: parsing a batch and resolving its devices can span a transfer.
+  const receivedAt = new Date();
   const body = await c.req.json().catch(() => null);
   if (!Array.isArray(body)) {
     return c.json({ ret: 1, msg: 'payload must be array' }, 400);
@@ -138,7 +152,7 @@ async function handleReportpost(c: Context, deviceType: RadarVendorType = 'unkno
     .map(mapReportItem)
     .filter((x): x is RadarReportInput => x !== null);
 
-  const accepted = await ingestRadarReports(await identifyRadarUploads(items, deviceType));
+  const accepted = await ingestRadarReports(await identifyRadarUploads(items, deviceType), receivedAt);
   const mqtt = await forwardRadarUploads('sleep_report', accepted);
   console.log(`[radar] reportpost stored=${accepted.length} mqtt=${mqtt}`);
   return c.json({ ret: 0, msg: 'ok', stored: accepted.length });
@@ -177,6 +191,7 @@ radarRoutes.get('/latest', requireAuth, async (c) => {
   if (!binding) return c.json({ error: 'not_bound' }, 404);
   const data = await getLatestRealtime(binding.mac, binding.radar_number, binding.bound_at);
   if (!data) return c.json({ error: 'no data' }, 404);
+  if (!await sameGrant(c, binding.bound_at)) return c.json({ error: 'not_bound' }, 404);
   return c.json(data);
 });
 
@@ -192,6 +207,7 @@ radarRoutes.get('/reports', requireAuth, async (c) => {
     binding.radar_number,
     binding.bound_at,
   );
+  if (!await sameGrant(c, binding.bound_at)) return c.json({ error: 'not_bound' }, 404);
   return c.json({ reports });
 });
 
@@ -208,11 +224,13 @@ radarRoutes.get('/report', requireAuth, async (c) => {
   }
   const report = await getSleepReport(binding.mac, date, binding.radar_number, binding.bound_at);
   if (!report) return c.json({ error: 'no report' }, 404);
+  if (!await sameGrant(c, binding.bound_at)) return c.json({ error: 'not_bound' }, 404);
   return c.json(report);
 });
 
 /** App 扫描：列出后端已收到数据的雷达 MAC */
 radarRoutes.get('/my-devices', requireAuth, async (c) => {
+  c.header('Cache-Control', 'no-store');
   const auth = c.get('auth');
   if (auth.type !== 'user') return c.json({ error: 'guest_not_allowed' }, 403);
   const devices = await listOwnedRadarDevices(auth.sub);
