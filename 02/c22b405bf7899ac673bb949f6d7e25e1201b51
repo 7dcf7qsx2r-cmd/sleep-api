@@ -1,0 +1,109 @@
+tests/br-binding.test.ts
+  f1c4474341236359 283-345
+  0cef779fa97fce54 1-102,106-203
+  7ea6f4b880e66d71 204,224-242,281-282,346-423
+src/routes/brBinding.ts
+  07267b50f3239126 1-104
+.github/workflows/deploy-production.yml
+  f1c4474341236359 81
+docs/br-mattress-binding.md
+  0cef779fa97fce54 1-2,13-18,20-55
+  07267b50f3239126 3-12,19
+src/services/radar.ts
+  f1c4474341236359 149-161
+src/services/brBinding.ts
+  0cef779fa97fce54 1-206
+tests/radar-nginx.test.ts
+  fa3f4bb4a48d5f25 1-2,7-13,73-132
+  f1c4474341236359 3-6,14-72
+src/routes/radar.ts
+  07267b50f3239126 22
+src/routes/admin/index.ts
+  07267b50f3239126 21
+  0cef779fa97fce54 2
+scripts/ci/setup-nginx-https.sh
+  fa3f4bb4a48d5f25 6-8,14,19-20,26-55,57,59-61,68-70,111-122,138-140,145-169,172-186,189,192-196,219,221-224,270-272,274-276
+  f1c4474341236359 197-218,220,225-230,273,279-282
+deploy/nginx/api.xmianai.com.conf
+  fa3f4bb4a48d5f25 2-31,50-91,110,112,123-125
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.7",
+  "base_commit_sha": "02c22b405bf7899ac673bb949f6d7e25e1201b51",
+  "prompts": {
+    "07267b50f3239126": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-07T14-04-08-01a24f1a-37f9-72b3-bc86-e45c16ee295a",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 121,
+      "total_deletions": 4,
+      "accepted_lines": 117,
+      "overriden_lines": 0
+    },
+    "0cef779fa97fce54": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-18T18-18-47-01a288a9-4fc4-7ed0-8672-1b7854469ca2",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 453,
+      "total_deletions": 4,
+      "accepted_lines": 451,
+      "overriden_lines": 1
+    },
+    "7ea6f4b880e66d71": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-18T18-19-00-01a288a9-83bb-7a02-9c3c-2e4204bd73fe",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 100,
+      "total_deletions": 0,
+      "accepted_lines": 100,
+      "overriden_lines": 0
+    },
+    "f1c4474341236359": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24f1a-37f9-72b3-bc86-e45c16ee295a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 177,
+      "total_deletions": 8,
+      "accepted_lines": 174,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/59bed3817e8fb0c1d2791f765b4fb4049b87df65baa8f733c4446b24a7c53384",
+      "token_usage": {
+        "input_tokens": 48145,
+        "output_tokens": 6447,
+        "cache_read_tokens": 3458293,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    },
+    "fa3f4bb4a48d5f25": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "rollout-2026-12-18T19-12-13-01a288da-3c3a-74b3-ae19-9969c9cb5bec",
+        "model": "unknown"
+      },
+      "human_author": "pengjun5437513 <pengjun@cvte.com>",
+      "messages": [],
+      "total_additions": 274,
+      "total_deletions": 36,
+      "accepted_lines": 270,
+      "overriden_lines": 0
+    }
+  }
+}
